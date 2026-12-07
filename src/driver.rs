@@ -6,7 +6,6 @@ use core::{cell::UnsafeCell, sync::atomic::{AtomicBool, Ordering}};
 use usb_device::{bus::{PollResult, UsbBus, UsbBusAllocator}, endpoint::{EndpointAddress, EndpointType}, UsbDirection, UsbError, Result};
 use crate::{model::*, peripheral::{read, write, modify}, packet::{Packet, Kind}};
 
-const GOTGCTL:u32=0x000;
 const GAHBCFG:u32=0x008;
 const GUSBCFG:u32=0x00c;
 const GRSTCTL:u32=0x010;
@@ -56,7 +55,6 @@ const RX_BASE:u32=128;
 const TX_WORDS:u32=16;
 const ACTIVE:u32=1<<15;
 const DATA0:u32=1<<28;
-const EPDIS:u32=1<<30;
 fn epreg(base:u32,n:usize)->u32{base+0x20*n as u32}
 fn fifo(n:usize)->u32{FIFO0+0x1000*n as u32}
 fn txsize(n:usize)->u32{if n==0{GNPTXFSIZ}else{0x100+4*n as u32}}
@@ -134,16 +132,17 @@ fn wait(reg:u32,mask:u32,value:u32)->bool {
 }
 fn flush(mask:u32)->bool {
     if !wait(GRSTCTL,AHB_IDLE,AHB_IDLE){return false;}
-    // TXFNUM=0 selects the only allocated TX FIFO.
+    // TXFNUM=0 selects EP0; 0x10 selects all TX FIFOs.
     write(GRSTCTL,mask);
     wait(GRSTCTL,mask&(RX_FLUSH|TX_FLUSH),0)
 }
-fn arm_out(s:&State,n:usize) {
-    let Some(c)=s.outs[n] else{return;};
+fn arm_out(s:&State,n:usize)->bool {
+    let Some(c)=s.outs[n] else{return false;};
     let ctl=epreg(OUT_CTL,n);
-    if read(ctl)&STALL!=0{return;}
+    if read(ctl)&STALL!=0{return false;}
     write(epreg(OUT_SIZE,n),(if n==0{3<<29}else{0})|PKTCNT|u32::from(c.mps));
     modify(ctl,0,EPENA|CNAK);
+    true
 }
 fn cancel_in(s:&mut State)->bool {
     modify(IN_CTL,0,SNAK);
@@ -229,7 +228,7 @@ fn receive(s:&mut State) {
     }
     for n in 0..ENDPOINT_COUNT{
         let bit=1u16<<n;
-        if s.out_rearm&bit!=0&&!s.packets[n].present(){arm_out(s,n);s.out_rearm&=!bit;}
+        if s.out_rearm&bit!=0&&!s.packets[n].present()&&arm_out(s,n){s.out_rearm&=!bit;}
     }
 }
 fn direction_ok(s:&State,n:usize,dir:UsbDirection)->bool{
@@ -301,7 +300,7 @@ impl UsbBus for N0120Bus {
             if s.fault!=ControllerFault::None{return Err(UsbError::InvalidState);}
             if !ep.is_out()||!Self::endpoint_valid(s,ep){return Err(UsbError::InvalidEndpoint);}
             let n=ep.index();let bit=1u16<<n;let len=s.packets[n].take(buf)?;
-            if s.out_rearm&bit!=0{arm_out(s,n);s.out_rearm&=!bit;}
+            if s.out_rearm&bit!=0&&arm_out(s,n){s.out_rearm&=!bit;}
             Ok(len)
         })
     }
@@ -310,7 +309,7 @@ impl UsbBus for N0120Bus {
             if s.fault!=ControllerFault::None||!Self::endpoint_valid(s,ep){return;}
             let n=ep.index();let bit=1u16<<n;let reg=epreg(if ep.is_in(){IN_CTL}else{OUT_CTL},n);
             modify(reg,STALL,if stalled{STALL}else if n!=0{DATA0}else{0});
-            if !stalled && ep.is_out() && !s.packets[n].present() && s.out_rearm&bit!=0{arm_out(s,n);s.out_rearm&=!bit;}
+            if !stalled && ep.is_out() && !s.packets[n].present() && s.out_rearm&bit!=0&&arm_out(s,n){s.out_rearm&=!bit;}
         })
     }
     fn is_stalled(&self,ep:EndpointAddress)->bool{
