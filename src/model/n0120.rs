@@ -7,8 +7,9 @@ pub const STACK_LOW: u32 = 0x2403_7000;
 pub const STACK_HIGH: u32 = 0x2403_f000;
 pub const EP0_PACKET_BYTES: u8 = 64;
 pub const ENDPOINT_COUNT: usize = 9;
-/// Conservative maximum FIFO reservation: 256 RX + 9 × 16 TX words.
-pub const MAX_FIFO_BUDGET: usize = 400;
+/// Maximum normal 64-byte endpoint profile: 272 RX + 9 × 16 TX words.
+/// ISO profiles use checked dynamic allocation up to PHYSICAL_FIFO_WORDS.
+pub const MAX_FIFO_BUDGET: usize = 416;
 // Stock-style 128-word RX FIFO + 16-word EP0 TX FIFO.
 pub const EP0_FIFO_BUDGET: usize = 144;
 // Confirmed by GHWCFG3 on the qualified N0120. Validate before use.

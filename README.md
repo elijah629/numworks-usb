@@ -105,3 +105,5 @@ See [capability boundaries](docs/capabilities.md). `DeviceOptions` allows 8/16/3
 ### Experimental ISO transfers
 
 Enable `experimental-isochronous` to allocate full-speed isochronous endpoints, 1–1023 bytes and `bInterval=1`. Shared RX storage and dedicated TX FIFO capacities are checked before allocation. Missed frames are counted by `Bus::isochronous_misses()`, not retransmitted. Other intervals are rejected, and timing/abort behavior needs physical qualification. Keep servicing and avoid display refresh/sleep during streaming.
+
+`service()` must be used to synchronize nonzero endpoint activation with the standard USB device state. `Restoration::matches()` reports bounded core quiescence and saved configuration comparison, including additional TX FIFOs; it does not prove full firmware state restoration.

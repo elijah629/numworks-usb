@@ -35,9 +35,11 @@ pub struct Restoration {
     pub after: [u32; 12],
     pub compared: u32,
     pub mismatch: u32,
+    pub tx_mismatch:u16,
+    pub quiesced:bool,
 }
 impl Restoration {
-    pub const fn matches(&self) -> bool { self.mismatch == 0 }
+    pub const fn matches(&self) -> bool { self.mismatch == 0 && self.tx_mismatch==0 && self.quiesced }
 }
 pub(crate) fn compare(before: [u32; 12]) -> Restoration {
     let after = core::array::from_fn(|i| read(SAVE_REGS[i]));
@@ -46,5 +48,5 @@ pub(crate) fn compare(before: [u32; 12]) -> Restoration {
         let mask = if SAVE_REGS[i] == 0 { 3 << 6 } else { u32::MAX };
         if (before[i] ^ after[i]) & mask != 0 { mismatch |= 1 << i; }
     }
-    Restoration { before, after, compared: (1 << SAVE_REGS.len()) - 1, mismatch }
+    Restoration { before, after, compared: (1 << SAVE_REGS.len()) - 1, mismatch, tx_mismatch:0,quiesced:false }
 }

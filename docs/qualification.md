@@ -19,3 +19,7 @@ Physical hot-plug/re-enumeration, official Epsilon discovery after exit, repeate
 ## Release gates (not satisfied)
 
 Hardware validation of the native controller, owned buffers and per-bus lock; exclusive firmware ownership contract; bounded-wait fault behavior; verified cleanup/coexistence; model-specific clock and power state validation; hardware test results; assigned public VID/PID. No finite stress test establishes Rust soundness.
+
+## Latest controller suite
+
+Desktop tests cover hardware configuration decode, endpoint direction maps, FIFO budget rejection, packet-bank allocation, independent packets, zero-length packets, and full-size ISO storage. Hardware profiles and instructions are maintained in numworks-memory-test. Physical wakeup/suspend, electrical signaling, USB-IF compliance, and firmware coexistence are separate manual gates; no hardware pass is implied by CI.

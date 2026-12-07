@@ -111,6 +111,7 @@ pub unsafe fn service(
     let mut polls = 0;
     loop {
         activity |= device.poll(classes);
+        match device.state(){UsbDeviceState::Configured=>device.bus().sync_configuration(true),UsbDeviceState::Default|UsbDeviceState::Addressed=>device.bus().sync_configuration(false),UsbDeviceState::Suspend=>{}}
         polls += 1;
         let fault = device.bus().fault();
         let pending = device.bus().pending_events();
