@@ -1,4 +1,4 @@
-//! N0120-specific, polled DWC2 endpoint-zero controller.
+//! N0120-specific, polled DWC2 device controller.
 //! Standard requests, descriptors and transfer state are owned by usb-device.
 //! Hardware sequences based on the DWC2 register interface and observed
 //! N0120 configuration; see docs/driver.md.
@@ -52,33 +52,46 @@ const TX_FLUSH:u32=1<<5;
 const CORE_RESET:u32=1;
 const WAIT_LIMIT:usize=100_000;
 const FIFO_DRAIN_LIMIT:usize=16;
-const RX_WORDS:u32=128; // same RX size as the stock Epsilon EP0 design
+const RX_BASE:u32=128;
 const TX_WORDS:u32=16;
+const ACTIVE:u32=1<<15;
+const DATA0:u32=1<<28;
+const EPDIS:u32=1<<30;
+fn epreg(base:u32,n:usize)->u32{base+0x20*n as u32}
+fn fifo(n:usize)->u32{FIFO0+0x1000*n as u32}
+fn txsize(n:usize)->u32{if n==0{GNPTXFSIZ}else{0x100+4*n as u32}}
+fn pktmask(n:usize)->u32{if n==0{PKTCNT}else{0x3ff<<19}}
+#[derive(Clone,Copy)]
+struct Config{mps:u16,ty:EndpointType}
+impl Config{fn ctl(self,n:usize)->u32{if n==0{0}else{ACTIVE|DATA0|((self.ty.to_bm_attributes() as u32&3)<<18)|u32::from(self.mps)}}}
+
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum ControllerFault { None=0, ClockOrResetTimeout=1, FifoTimeout=2, UnexpectedSpeed=3, UnexpectedPacket=4 }
 
 struct State {
-    packet:Packet,
-    in_pending:bool,
-    in_complete:bool,
+    packets:[Packet;ENDPOINT_COUNT],
+    in_pending:u16,
+    in_complete:u16,
     setup_complete:bool,
-    out_rearm:bool,
+    out_rearm:u16,
     fault:ControllerFault,
-    in_alloc:bool,
-    out_alloc:bool,
+    ins:[Option<Config>;ENDPOINT_COUNT],
+    outs:[Option<Config>;ENDPOINT_COUNT],
+    directions:u32,
+    max_in:usize,
     trdt:u32,
 }
 impl State {
-    const fn new(trdt:u32)->Self {
-        Self {packet:Packet::new(),in_pending:false,in_complete:false,setup_complete:false,out_rearm:false,
-            fault:ControllerFault::None,in_alloc:false,out_alloc:false,trdt}
+    fn new(trdt:u32,directions:u32,max_in:usize)->Self {
+        Self {packets:core::array::from_fn(|_|Packet::new()),in_pending:0,in_complete:0,setup_complete:false,out_rearm:0,
+            fault:ControllerFault::None,ins:[None;ENDPOINT_COUNT],outs:[None;ENDPOINT_COUNT],directions,max_in,trdt}
     }
     fn clear_transfer(&mut self) {
-        self.packet.clear();
-        self.in_pending=false; self.in_complete=false;
-        self.setup_complete=false; self.out_rearm=false;
+        for p in &mut self.packets{p.clear();}
+        self.in_pending=0; self.in_complete=0;
+        self.setup_complete=false; self.out_rearm=0;
     }
     fn fail(&mut self,fault:ControllerFault) {
         self.fault=fault;
@@ -99,8 +112,8 @@ unsafe impl Sync for N0120Bus {}
 struct Unlock<'a>(&'a AtomicBool);
 impl Drop for Unlock<'_> { fn drop(&mut self){self.0.store(false,Ordering::Release);} }
 impl N0120Bus {
-    pub(crate) fn new(trdt:u32)->UsbBusAllocator<Self> {
-        UsbBusAllocator::new(Self {locked:AtomicBool::new(false),state:UnsafeCell::new(State::new(trdt))})
+    pub(crate) fn new(trdt:u32,directions:u32,max_in:usize)->UsbBusAllocator<Self> {
+        UsbBusAllocator::new(Self {locked:AtomicBool::new(false),state:UnsafeCell::new(State::new(trdt,directions,max_in))})
     }
     fn with<R>(&self,f:impl FnOnce(&mut State)->R)->R {
         assert!(self.locked.compare_exchange(false,true,Ordering::Acquire,Ordering::Relaxed).is_ok(),
@@ -109,10 +122,10 @@ impl N0120Bus {
         // SAFETY: exclusive access until guard drops; no reference escapes.
         f(unsafe{&mut *self.state.get()})
     }
-    pub fn endpoint_guards_intact(&self)->bool {self.with(|s|s.packet.guards_intact())}
+    pub fn endpoint_guards_intact(&self)->bool {self.with(|s|s.packets.iter().all(Packet::guards_intact))}
     pub fn fault(&self)->ControllerFault {self.with(|s|s.fault)}
     fn endpoint_valid(s:&State,ep:EndpointAddress)->bool {
-        ep.index()==0 && if ep.is_in(){s.in_alloc}else{s.out_alloc}
+        ep.index()<ENDPOINT_COUNT && if ep.is_in(){s.ins[ep.index()].is_some()}else{s.outs[ep.index()].is_some()}
     }
 }
 fn wait(reg:u32,mask:u32,value:u32)->bool {
@@ -123,101 +136,124 @@ fn flush(mask:u32)->bool {
     if !wait(GRSTCTL,AHB_IDLE,AHB_IDLE){return false;}
     // TXFNUM=0 selects the only allocated TX FIFO.
     write(GRSTCTL,mask);
-    wait(GRSTCTL,mask,0)
+    wait(GRSTCTL,mask&(RX_FLUSH|TX_FLUSH),0)
 }
-fn arm_out() {
-    // Single OUT packet; SETUP reception is always armed. Only reprogram
-    // after packet completion, not while a transfer is still active.
-    write(OUT_SIZE,(3<<29)|PKTCNT|64);
-    modify(OUT_CTL,STALL,EPENA|CNAK);
+fn arm_out(s:&State,n:usize) {
+    let Some(c)=s.outs[n] else{return;};
+    let ctl=epreg(OUT_CTL,n);
+    if read(ctl)&STALL!=0{return;}
+    write(epreg(OUT_SIZE,n),(if n==0{3<<29}else{0})|PKTCNT|u32::from(c.mps));
+    modify(ctl,0,EPENA|CNAK);
 }
 fn cancel_in(s:&mut State)->bool {
     modify(IN_CTL,0,SNAK);
-    if read(IN_SIZE)&PKTCNT!=0 || s.in_pending {
+    if read(IN_SIZE)&PKTCNT!=0 || s.in_pending&1!=0 {
         if !flush(TX_FLUSH){s.fail(ControllerFault::FifoTimeout);return false;}
     }
-    write(IN_SIZE,0);
-    write(IN_INT,XFRC);
-    s.in_pending=false;s.in_complete=false;
-    true
+    write(IN_SIZE,0);write(IN_INT,XFRC);
+    s.in_pending&=!1;s.in_complete&=!1;true
+}
+fn rx_words(s:&State)->u32{
+    RX_BASE+16*s.outs[1..].iter().filter(|v|v.is_some()).count() as u32
 }
 fn reset_endpoints(s:&mut State) {
     s.clear_transfer();
     modify(DCFG,0x7f<<4,0);
     write(DAINTMSK,0);
-    modify(IN_CTL,0,SNAK);
-    modify(OUT_CTL,0,SNAK);
-    if !flush(RX_FLUSH|TX_FLUSH){s.fail(ControllerFault::FifoTimeout);return;}
-    write(GRXFSIZ,RX_WORDS);
-    write(GNPTXFSIZ,(TX_WORDS<<16)|RX_WORDS);
-    write(IN_INT,0xff);
-    write(OUT_INT,0xff);
-    write(IN_SIZE,0);
-    write(IN_CTL,SNAK);
-    write(OUT_CTL,0);
-    arm_out();
-    write(DIEPMSK,XFRC);
-    // OUT completion is handled via RX status FIFO; no OUT IRQ required.
-    write(DOEPMSK,0);
-    write(DAINTMSK,1);
+    // Reset is called after core reset or host bus reset, when previous
+    // transactions are invalid. Keep unused endpoints untouched.
+    for n in 0..ENDPOINT_COUNT {
+        if s.ins[n].is_some(){modify(epreg(IN_CTL,n),0,SNAK);}
+        if s.outs[n].is_some(){modify(epreg(OUT_CTL,n),0,SNAK);}
+    }
+    if !flush(RX_FLUSH|TX_FLUSH|(0x10<<6)){s.fail(ControllerFault::FifoTimeout);return;}
+    let rx=rx_words(s);
+    write(GRXFSIZ,rx);
+    let mut top=rx;
+    let mut mask=0;
+    for n in 0..ENDPOINT_COUNT {
+        if let Some(c)=s.ins[n]{
+            if top+TX_WORDS>PHYSICAL_FIFO_WORDS as u32{s.fail(ControllerFault::FifoTimeout);return;}
+            write(txsize(n),(TX_WORDS<<16)|top);top+=TX_WORDS;
+            write(epreg(IN_INT,n),0xff);
+            write(epreg(IN_SIZE,n),0);
+            write(epreg(IN_CTL,n),c.ctl(n)|SNAK|((n as u32)<<22));
+            mask|=1<<n;
+        }
+        if let Some(c)=s.outs[n]{
+            write(epreg(OUT_INT,n),0xff);
+            write(epreg(OUT_CTL,n),c.ctl(n)|SNAK);
+            arm_out(s,n);
+        }
+    }
+    write(DIEPMSK,XFRC);write(DOEPMSK,0);write(DAINTMSK,mask);
 }
 fn receive(s:&mut State) {
     for _ in 0..FIFO_DRAIN_LIMIT {
         if read(GINTSTS)&RXFLVL==0{break;}
         let peek=read(GRXSTSR);
         let status=(peek>>17)&15;
-        // Preserve an unread data packet until usb-device consumes it.
-        // A newer SETUP supersedes an older transaction.
-        if status==2 && s.packet.present(){break;}
+        let n=(peek&15) as usize;
+        if status==2 && n<ENDPOINT_COUNT && s.packets[n].present(){break;}
         let word=read(GRXSTSP);
-        let endpoint=word&15;
+        let n=(word&15) as usize;
         let len=((word>>4)&0x7ff) as usize;
         let status=(word>>17)&15;
+        if status==1 {continue;} // global OUT NAK effective
+        if n>=ENDPOINT_COUNT || s.outs[n].is_none(){
+            if matches!(status,2|6){for _ in (0..len).step_by(4){let _=read(FIFO0);}}
+            s.fail(ControllerFault::UnexpectedPacket);return;
+        }
+        let bit=1u16<<n;
         match status {
             2|6=>{
                 let mut bytes=[0u8;64];
                 for i in (0..len).step_by(4){
-                    let w=read(FIFO0).to_le_bytes();
-                    let n=(len-i).min(4);
-                    if i+n<=bytes.len(){bytes[i..i+n].copy_from_slice(&w[..n]);}
+                    let w=read(FIFO0).to_le_bytes();let count=(len-i).min(4);
+                    if i+count<=64{bytes[i..i+count].copy_from_slice(&w[..count]);}
                 }
-                if endpoint!=0 || len>64 || (status==6 && len!=8) {
+                if len>usize::from(s.outs[n].unwrap().mps) || (status==6&&(n!=0||len!=8)){
                     s.fail(ControllerFault::UnexpectedPacket);return;
                 }
                 if status==6 {
-                    // SETUP aborts the previous control transaction. Discard
-                    // old IN completion before reporting the new request.
                     if !cancel_in(s){return;}
-                    modify(IN_CTL,STALL,0);
-                    s.packet.clear();
-                    s.setup_complete=false;
-                    s.out_rearm=false;
-                    s.packet.store(Kind::Setup,&bytes[..len]);
-                } else {
-                    s.packet.store(Kind::Out,&bytes[..len]);
-                }
+                    modify(IN_CTL,STALL,0);modify(OUT_CTL,STALL,0);
+                    s.packets[0].clear();s.setup_complete=false;s.out_rearm&=!1;
+                    s.packets[0].store(Kind::Setup,&bytes[..len]);
+                }else{s.packets[n].store(Kind::Out,&bytes[..len]);}
             }
-            3=>{s.out_rearm=true;write(OUT_INT,XFRC);}
-            4=>{s.setup_complete=true;s.out_rearm=true;write(OUT_INT,1<<3);}
-            1=>{} // global OUT NAK effective
-            _=>{if len!=0 {for _ in (0..len).step_by(4){let _=read(FIFO0);}s.fail(ControllerFault::UnexpectedPacket);return;}}
+            3=>{s.out_rearm|=bit;write(epreg(OUT_INT,n),XFRC);}
+            4 if n==0=>{s.setup_complete=true;s.out_rearm|=1;write(OUT_INT,1<<3);}
+            _=>{if len!=0{for _ in (0..len).step_by(4){let _=read(FIFO0);}s.fail(ControllerFault::UnexpectedPacket);return;}}
         }
     }
-    // If usb-device consumed the packet before its completion status
-    // arrived, re-arm now. Otherwise read() performs the re-arm.
-    if s.out_rearm && !s.packet.present(){arm_out();s.out_rearm=false;}
+    for n in 0..ENDPOINT_COUNT{
+        let bit=1u16<<n;
+        if s.out_rearm&bit!=0&&!s.packets[n].present(){arm_out(s,n);s.out_rearm&=!bit;}
+    }
 }
-
+fn direction_ok(s:&State,n:usize,dir:UsbDirection)->bool{
+    if n>=ENDPOINT_COUNT{return false;}
+    let kind=(s.directions>>(2*n))&3;
+    match dir{UsbDirection::In=>n<=s.max_in&&(kind==0||kind==1),UsbDirection::Out=>kind==0||kind==2}
+}
 impl UsbBus for N0120Bus {
     fn alloc_ep(&mut self,dir:UsbDirection,addr:Option<EndpointAddress>,ty:EndpointType,mps:u16,_interval:u8)->Result<EndpointAddress>{
-        if ty!=EndpointType::Control{return Err(UsbError::EndpointOverflow);}
-        if mps!=64{return Err(UsbError::Unsupported);}
-        let ep=EndpointAddress::from_parts(0,dir);
-        if addr.is_some_and(|a|a!=ep){return Err(UsbError::InvalidEndpoint);}
+        // Isochronous scheduling and >64-byte packets are intentionally
+        // unsupported until qualified. Nonzero control endpoints likewise.
+        if !matches!(ty,EndpointType::Control|EndpointType::Bulk|EndpointType::Interrupt){return Err(UsbError::Unsupported);}
+        if !matches!(mps,8|16|32|64)&&ty!=EndpointType::Interrupt{return Err(UsbError::Unsupported);}
+        if mps==0||mps>64||ty==EndpointType::Control&&mps!=64{return Err(UsbError::Unsupported);}
         let s=self.state.get_mut();
-        let allocated=if dir==UsbDirection::In{&mut s.in_alloc}else{&mut s.out_alloc};
-        if *allocated{return Err(UsbError::InvalidEndpoint);}
-        *allocated=true;Ok(ep)
+        let available=|n:usize|direction_ok(s,n,dir)&&(n==0)==(ty==EndpointType::Control)
+            && if dir==UsbDirection::In{s.ins[n].is_none()}else{s.outs[n].is_none()};
+        let n=if let Some(a)=addr{
+            if a.direction()!=dir||!available(a.index()){return Err(UsbError::InvalidEndpoint);}
+            a.index()
+        }else{(0..ENDPOINT_COUNT).find(|&n|available(n)).ok_or(UsbError::EndpointOverflow)?};
+        let c=Some(Config{mps,ty});
+        if dir==UsbDirection::In{s.ins[n]=c;}else{s.outs[n]=c;}
+        Ok(EndpointAddress::from_parts(n,dir))
     }
     fn enable(&mut self){
         let s=self.state.get_mut();
@@ -247,14 +283,16 @@ impl UsbBus for N0120Bus {
         self.with(|s|{
             if s.fault!=ControllerFault::None{return Err(UsbError::InvalidState);}
             if !ep.is_in()||!Self::endpoint_valid(s,ep){return Err(UsbError::InvalidEndpoint);}
-            if buf.len()>64{return Err(UsbError::BufferOverflow);}
-            if s.in_pending || read(IN_SIZE)&PKTCNT!=0{return Err(UsbError::WouldBlock);}
-            if buf.len().div_ceil(4)>((read(IN_FREE)&0xffff) as usize){return Err(UsbError::WouldBlock);}
-            write(IN_INT,XFRC);
-            write(IN_SIZE,PKTCNT|buf.len() as u32);
-            s.in_pending=true;
-            modify(IN_CTL,STALL,EPENA|CNAK);
-            for chunk in buf.chunks(4){let mut w=[0u8;4];w[..chunk.len()].copy_from_slice(chunk);write(FIFO0,u32::from_le_bytes(w));}
+            let n=ep.index();let bit=1u16<<n;
+            if buf.len()>usize::from(s.ins[n].unwrap().mps){return Err(UsbError::BufferOverflow);}
+            if s.in_pending&bit!=0 || read(epreg(IN_SIZE,n))&pktmask(n)!=0{return Err(UsbError::WouldBlock);}
+            if read(epreg(IN_CTL,n))&STALL!=0{return Err(UsbError::WouldBlock);}
+            if buf.len().div_ceil(4)>((read(epreg(IN_FREE,n))&0xffff) as usize){return Err(UsbError::WouldBlock);}
+            write(epreg(IN_INT,n),XFRC);
+            write(epreg(IN_SIZE,n),PKTCNT|buf.len() as u32);
+            s.in_pending|=bit;
+            modify(epreg(IN_CTL,n),0,EPENA|CNAK);
+            for chunk in buf.chunks(4){let mut w=[0u8;4];w[..chunk.len()].copy_from_slice(chunk);write(fifo(n),u32::from_le_bytes(w));}
             Ok(buf.len())
         })
     }
@@ -262,21 +300,21 @@ impl UsbBus for N0120Bus {
         self.with(|s|{
             if s.fault!=ControllerFault::None{return Err(UsbError::InvalidState);}
             if !ep.is_out()||!Self::endpoint_valid(s,ep){return Err(UsbError::InvalidEndpoint);}
-            let n=s.packet.take(buf)?;
-            if s.out_rearm{arm_out();s.out_rearm=false;}
-            Ok(n)
+            let n=ep.index();let bit=1u16<<n;let len=s.packets[n].take(buf)?;
+            if s.out_rearm&bit!=0{arm_out(s,n);s.out_rearm&=!bit;}
+            Ok(len)
         })
     }
     fn set_stalled(&self,ep:EndpointAddress,stalled:bool){
         self.with(|s|{
             if s.fault!=ControllerFault::None||!Self::endpoint_valid(s,ep){return;}
-            let reg=if ep.is_in(){IN_CTL}else{OUT_CTL};
-            modify(reg,STALL,if stalled{STALL}else{0});
-            if !stalled && ep.is_out() && !s.packet.present() && s.out_rearm{arm_out();s.out_rearm=false;}
+            let n=ep.index();let bit=1u16<<n;let reg=epreg(if ep.is_in(){IN_CTL}else{OUT_CTL},n);
+            modify(reg,STALL,if stalled{STALL}else if n!=0{DATA0}else{0});
+            if !stalled && ep.is_out() && !s.packets[n].present() && s.out_rearm&bit!=0{arm_out(s,n);s.out_rearm&=!bit;}
         })
     }
     fn is_stalled(&self,ep:EndpointAddress)->bool{
-        self.with(|s|!Self::endpoint_valid(s,ep)||read(if ep.is_in(){IN_CTL}else{OUT_CTL})&STALL!=0)
+        self.with(|s|!Self::endpoint_valid(s,ep)||read(epreg(if ep.is_in(){IN_CTL}else{OUT_CTL},ep.index()))&STALL!=0)
     }
     fn suspend(&self){} // No clock gating in unprivileged NWA.
     fn resume(&self){}
@@ -289,8 +327,8 @@ impl UsbBus for N0120Bus {
                 s.clear_transfer();
                 // Let usb-device reset its state after speed enumeration.
                 modify(DCFG,0x7f<<4,0);
-                if !flush(RX_FLUSH|TX_FLUSH){s.fail(ControllerFault::FifoTimeout);return PollResult::None;}
-                write(IN_INT,0xff);write(OUT_INT,0xff);
+                if !flush(RX_FLUSH|TX_FLUSH|(0x10<<6)){s.fail(ControllerFault::FifoTimeout);return PollResult::None;}
+                for n in 0..ENDPOINT_COUNT{if s.ins[n].is_some(){write(epreg(IN_INT,n),0xff);}if s.outs[n].is_some(){write(epreg(OUT_INT,n),0xff);}}
             }
             if events&ENUMDNE!=0{
                 write(GINTSTS,ENUMDNE);
@@ -302,16 +340,20 @@ impl UsbBus for N0120Bus {
             // Drain queued OUT/SETUP statuses before interpreting IN completion.
             receive(s);
             if s.fault!=ControllerFault::None{return PollResult::None;}
-            if read(IN_INT)&XFRC!=0{
-                write(IN_INT,XFRC);
-                if s.in_pending{s.in_pending=false;s.in_complete=true;}
+            let mut out=0u16;
+            for n in 0..ENDPOINT_COUNT{
+                let bit=1u16<<n;
+                if s.ins[n].is_some()&&read(epreg(IN_INT,n))&XFRC!=0{
+                    write(epreg(IN_INT,n),XFRC);
+                    if s.in_pending&bit!=0{s.in_pending&=!bit;s.in_complete|=bit;}
+                }
+                if s.packets[n].kind()==Some(Kind::Out){out|=bit;}
             }
-            let setup=s.packet.kind()==Some(Kind::Setup)&&s.setup_complete;
-            let out=s.packet.kind()==Some(Kind::Out);
-            if setup {s.in_complete=false;}
+            let setup=s.packets[0].kind()==Some(Kind::Setup)&&s.setup_complete;
+            if setup{s.in_complete&=!1;}
             let complete=core::mem::take(&mut s.in_complete);
-            if setup||out||complete{
-                return PollResult::Data{ep_setup:setup as u16,ep_out:out as u16,ep_in_complete:complete as u16};
+            if setup||out!=0||complete!=0{
+                return PollResult::Data{ep_setup:setup as u16,ep_out:out,ep_in_complete:complete};
             }
             if events&SUSPEND!=0{write(GINTSTS,SUSPEND);return PollResult::Suspend;}
             PollResult::None
