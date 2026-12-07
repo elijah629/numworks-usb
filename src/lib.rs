@@ -24,7 +24,7 @@ pub mod session;
 mod critical;
 
 #[cfg(all(feature = "n0120", target_arch = "arm", target_os = "none"))]
-pub use peripheral::{build_device, is_plugged, Bus};
+pub use peripheral::{build_device, is_plugged, service, Bus, ServiceReport, SERVICE_BUDGET};
 #[cfg(all(feature = "n0120", target_arch = "arm", target_os = "none"))]
 pub use session::{EndpointGuards, InitStage, Session};
 #[cfg(all(feature = "n0120", target_arch = "arm", target_os = "none"))]
