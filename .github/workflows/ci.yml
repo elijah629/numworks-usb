@@ -1,0 +1,28 @@
+name: CI
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - name: Install Rust
+        run: |
+          rustup toolchain install 1.96 --profile minimal --target thumbv7em-none-eabihf
+          rustup override set 1.96
+      - name: Model tests
+        run: cargo test --locked
+      - name: Bare-metal type check
+        run: cargo check --locked --target thumbv7em-none-eabihf --no-default-features --features n0120,poll-only-critical-section
+      - name: Reject unsupported models
+        run: |
+          for feature in n0110 n0115; do
+            if cargo check --locked --no-default-features --features "$feature" > unsupported.log 2>&1; then
+              cat unsupported.log
+              exit 1
+            fi
+            grep -q "reserved model features" unsupported.log
+          done

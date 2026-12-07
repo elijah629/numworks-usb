@@ -1,0 +1,26 @@
+[package]
+name = "numworks-usb"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.96"
+description = "Experimental USB device adapter for stock NumWorks external applications"
+repository = "https://github.com/elijah629/numworks-usb"
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+keywords = ["numworks", "usb", "embedded", "no-std"]
+categories = ["embedded", "no-std"]
+publish = false
+
+[features]
+default = ["n0120"]
+n0120 = ["dep:synopsys-usb-otg", "dep:usb-device"]
+# Reserved model selectors: deliberately fail compilation until implemented.
+n0110 = []
+n0115 = []
+# Explicitly opt in only for single-context Epsilon NWA applications.
+poll-only-critical-section = ["dep:critical-section"]
+
+[target.'cfg(all(target_arch = "arm", target_os = "none"))'.dependencies]
+synopsys-usb-otg = { version = "=0.5.0", features = ["hs"], optional = true }
+usb-device = { version = "=0.3.2", optional = true }
+critical-section = { version = "=1.2.0", optional = true }
