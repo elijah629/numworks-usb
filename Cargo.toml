@@ -17,6 +17,7 @@ n0120 = ["dep:usb-device"]
 # Reserved model selectors: deliberately fail compilation until implemented.
 n0110 = []
 n0115 = []
+experimental-isochronous = []
 # Compatibility feature; no global backend is installed.
 poll-only-critical-section = []
 

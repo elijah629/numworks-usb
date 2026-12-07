@@ -26,6 +26,10 @@ pub mod session;
 mod driver;
 #[cfg(all(feature = "n0120", any(test, all(target_arch = "arm", target_os = "none"))))]
 mod packet;
+#[cfg(all(feature = "n0120", any(test, all(target_arch = "arm", target_os = "none"))))]
+mod rx_bank;
+#[cfg(all(feature = "n0120", any(test, all(target_arch = "arm", target_os = "none"))))]
+mod fifo_plan;
 
 #[cfg(all(feature = "n0120", target_arch = "arm", target_os = "none"))]
 pub use peripheral::{build_device, build_device_with_options, DeviceOptions, remote_wakeup, is_plugged, service, Bus, ServiceReport, SERVICE_BUDGET};

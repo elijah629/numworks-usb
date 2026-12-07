@@ -17,6 +17,10 @@ jobs:
         run: cargo test --locked
       - name: Bare-metal type check
         run: cargo check --locked --target thumbv7em-none-eabihf --no-default-features --features n0120,poll-only-critical-section
+      - name: Experimental ISO tests and ARM check
+        run: |
+          cargo test --locked --features experimental-isochronous
+          cargo check --locked --target thumbv7em-none-eabihf --features experimental-isochronous
       - name: Reject unsupported models
         run: |
           for feature in n0110 n0115; do
