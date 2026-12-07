@@ -62,7 +62,8 @@ pub unsafe fn build_device_with_options(bus:&UsbBusAllocator<Bus>,vid_pid:UsbVid
         .max_packet_size_0(options.ep0_packet_size)
         .map_err(|_|UsbError::Unsupported)?
         .build();
-    modify(0x008, 1, 0);
+    // enable() already masks global IRQ output. Avoid a redundant MMIO
+    // access after allocator freeze while the device is detached.
     Ok(device)
 }
 
