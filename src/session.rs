@@ -1,6 +1,6 @@
 //! Scoped experimental controller ownership and best-effort restoration.
 use crate::{diagnostics::{self, Restoration, SAVE_REGS}, model::*, peripheral::{self, Bus}};
-use crate::driver::N0120Bus;
+use crate::driver::{N0120Bus, ControllerInitStage};
 use usb_device::bus::UsbBusAllocator;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -56,7 +56,15 @@ impl Session {
         &mut self,
         run: impl for<'a> FnOnce(&'a UsbBusAllocator<Bus>) -> R,
     ) -> R {
-        let bus = N0120Bus::new(self.pre.stock_trdt(), peripheral::read(0x044), ((self.pre.hwcfg4>>26)&15) as usize);
+        unsafe { self.with_bus_traced(None, run) }
+    }
+    /// As with_bus, with a one-shot initialization trace. The hook must not
+    /// access USB, sleep, or reenter the bus; it runs only on initial enable.
+    /// # Safety
+    /// Same ownership requirements as with_bus.
+    #[inline(never)]
+    pub unsafe fn with_bus_traced<R>(&mut self, trace:Option<fn(ControllerInitStage)>, run:impl for<'a> FnOnce(&'a UsbBusAllocator<Bus>)->R)->R {
+        let bus = N0120Bus::new(self.pre.stock_trdt(), peripheral::read(0x044), ((self.pre.hwcfg4>>26)&15) as usize,trace);
         run(&bus)
     }
 
