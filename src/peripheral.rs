@@ -80,7 +80,7 @@ pub const SERVICE_BUDGET: u8 = 32;
 // GINTSTS bits that controller poll consumes (not SOF or permanently
 // asserted TX FIFO-empty bits). RXFLVL may remain set even when
 // UsbDevice::poll returns false after consuming a status-only entry.
-const PENDING_EVENTS: u32 = crate::driver::EVENTS & !(1 << 19);
+
 
 /// Outcome of a bounded USB service turn.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -113,7 +113,7 @@ pub unsafe fn service(
         activity |= device.poll(classes);
         polls += 1;
         let fault = device.bus().fault();
-        let pending = fault == crate::driver::ControllerFault::None && read(0x014) & PENDING_EVENTS != 0;
+        let pending = device.bus().pending_events();
         if !pending || polls == SERVICE_BUDGET {
             return ServiceReport { polls, activity, pending, fault };
         }

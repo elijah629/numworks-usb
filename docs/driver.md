@@ -16,3 +16,5 @@ New controller implementation is **not hardware-qualified**. The previous backen
 ## Multi-endpoint extension
 
 EP0 control plus endpoint numbers 1–8, independent IN/OUT allocation where the hardware direction map permits. Full-speed bulk MPS 8/16/32/64 and interrupt MPS 1–64. One owned RX packet per endpoint, per-endpoint IN completion masks, dedicated TX FIFO allocation, shared RX capacity scaled by allocated OUT endpoints. Worst-case reservation 400 of 952 words. Device descriptors use the standard usb-device 256-byte control buffer feature. Nonzero control and isochronous transfers are explicitly unsupported (the latter needs frame-aware scheduling and larger packets). GHWCFG1 is read before allocation; dedicated FIFO support is required. Nonzero TX FIFO configuration registers are saved/restored, but endpoint transfer state restoration remains unverified. No physical transfer success claimed yet.
+
+The latest allocation planner supports larger packets with the opt-in ISO feature and a compact RX arena. The normal endpoint profile remains control/bulk/interrupt. ISO frame parity, missed-frame abort/rearm, and dynamic FIFO sizes need hardware qualification.

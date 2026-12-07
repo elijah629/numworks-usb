@@ -4,7 +4,7 @@
 //! N0120 configuration; see docs/driver.md.
 use core::{cell::UnsafeCell, sync::atomic::{AtomicBool, Ordering}};
 use usb_device::{bus::{PollResult, UsbBus, UsbBusAllocator}, endpoint::{EndpointAddress, EndpointType}, UsbDirection, UsbError, Result};
-use crate::{model::*, peripheral::{read, write, modify, uptime_ms}, packet::{Packet, Kind}};
+use crate::{model::*, peripheral::{read, write, modify, uptime_ms}, packet::Kind, rx_bank::{Bank,MAX_PACKET}, fifo_plan};
 
 const GAHBCFG:u32=0x008;
 const GUSBCFG:u32=0x00c;
@@ -39,6 +39,7 @@ const IEPINT:u32=1<<18;
 const OEPINT:u32=1<<19;
 const WAKE:u32=1<<31;
 pub(crate) const EVENTS:u32=RXFLVL|SUSPEND|USBRST|ENUMDNE|IEPINT|OEPINT|WAKE;
+const ISO_EVENTS:u32=ISO_IN_MISS|ISO_OUT_MISS;
 const STALL:u32=1<<21;
 const CNAK:u32=1<<26;
 const SNAK:u32=1<<27;
@@ -51,8 +52,16 @@ const TX_FLUSH:u32=1<<5;
 const CORE_RESET:u32=1;
 const WAIT_LIMIT:usize=100_000;
 const FIFO_DRAIN_LIMIT:usize=16;
-const RX_BASE:u32=128;
-const TX_WORDS:u32=16;
+const ISO_IN_MISS:u32=1<<20;
+const ISO_OUT_MISS:u32=1<<21;
+const GLOBAL_OUT_NAK:u32=1<<7;
+const SET_GLOBAL_OUT_NAK:u32=1<<9;
+const CLEAR_GLOBAL_OUT_NAK:u32=1<<10;
+const EPDIS:u32=1<<30;
+const EPDISD:u32=1<<1;
+const ODD_FRAME:u32=1<<29;
+const FRAME_SELECT:u32=DATA0|ODD_FRAME;
+fn next_frame_flag()->u32{if read(DSTS)&(1<<8)==0{ODD_FRAME}else{DATA0}}
 const ACTIVE:u32=1<<15;
 const DATA0:u32=1<<28;
 fn epreg(base:u32,n:usize)->u32{base+0x20*n as u32}
@@ -61,7 +70,7 @@ fn txsize(n:usize)->u32{if n==0{GNPTXFSIZ}else{0x100+4*n as u32}}
 fn pktmask(n:usize)->u32{if n==0{PKTCNT}else{0x3ff<<19}}
 #[derive(Clone,Copy)]
 struct Config{mps:u16,ty:EndpointType}
-impl Config{fn ctl(self,n:usize)->u32{if n==0{match self.mps{64=>0,32=>1,16=>2,_=>3}}else{ACTIVE|DATA0|((self.ty.to_bm_attributes() as u32&3)<<18)|u32::from(self.mps)}}}
+impl Config{fn iso(self)->bool{matches!(self.ty,EndpointType::Isochronous{..})}fn ctl(self,n:usize)->u32{if n==0{match self.mps{64=>0,32=>1,16=>2,_=>3}}else{ACTIVE|(if self.iso(){0}else{DATA0})|((self.ty.to_bm_attributes() as u32&3)<<18)|u32::from(self.mps)}}}
 
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -69,7 +78,11 @@ impl Config{fn ctl(self,n:usize)->u32{if n==0{match self.mps{64=>0,32=>1,16=>2,_
 pub enum ControllerFault { None=0, ClockOrResetTimeout=1, FifoTimeout=2, UnexpectedSpeed=3, UnexpectedPacket=4 }
 
 struct State {
-    packets:[Packet;ENDPOINT_COUNT],
+    packets:Bank,
+    iso_in_missed:u32,
+    iso_out_missed:u32,
+    iso_out_disable:u16,
+    iso_disable_started:Option<u32>,
     in_pending:u16,
     in_complete:u16,
     setup_complete:bool,
@@ -86,11 +99,11 @@ struct State {
 }
 impl State {
     fn new(trdt:u32,directions:u32,max_in:usize)->Self {
-        Self {packets:core::array::from_fn(|_|Packet::new()),in_pending:0,in_complete:0,setup_complete:false,out_rearm:0,
+        Self {packets:Bank::new(),iso_in_missed:0,iso_out_missed:0,iso_out_disable:0,iso_disable_started:None,in_pending:0,in_complete:0,setup_complete:false,out_rearm:0,
             fault:ControllerFault::None,ins:[None;ENDPOINT_COUNT],outs:[None;ENDPOINT_COUNT],directions,max_in,trdt,reconnect_at:None,suspended_at:None,remote_signaled:false}
     }
     fn clear_transfer(&mut self) {
-        for p in &mut self.packets{p.clear();}
+        self.packets.clear_all();self.iso_out_disable=0;self.iso_disable_started=None;
         self.in_pending=0; self.in_complete=0;
         self.setup_complete=false; self.out_rearm=0;
     }
@@ -124,7 +137,9 @@ impl N0120Bus {
         // SAFETY: exclusive access until guard drops; no reference escapes.
         f(unsafe{&mut *self.state.get()})
     }
-    pub fn endpoint_guards_intact(&self)->bool {self.with(|s|s.packets.iter().all(Packet::guards_intact))}
+    pub fn endpoint_guards_intact(&self)->bool {self.with(|s|s.packets.guards_intact())}
+    pub fn isochronous_misses(&self)->(u32,u32){self.with(|s|(s.iso_in_missed,s.iso_out_missed))}
+    pub(crate) fn pending_events(&self)->bool{self.with(|s|s.fault==ControllerFault::None&&s.reconnect_at.is_none()&&(read(GINTSTS)&((EVENTS&!OEPINT)|if cfg!(feature="experimental-isochronous"){ISO_EVENTS}else{0})!=0||s.iso_disable_started.is_some()))}
     pub fn fault(&self)->ControllerFault {self.with(|s|s.fault)}
     /// Device-level wakeup eligibility is checked by the public wrapper.
     pub(crate) fn signal_remote_wakeup(&self)->Result<()> {
@@ -161,7 +176,7 @@ fn arm_out(s:&State,n:usize)->bool {
     let ctl=epreg(OUT_CTL,n);
     if read(ctl)&STALL!=0{return false;}
     write(epreg(OUT_SIZE,n),(if n==0{3<<29}else{0})|PKTCNT|u32::from(c.mps));
-    modify(ctl,0,EPENA|CNAK);
+    if c.iso(){modify(ctl,FRAME_SELECT,EPENA|CNAK|next_frame_flag());}else{modify(ctl,0,EPENA|CNAK);}
     true
 }
 fn cancel_in(s:&mut State)->bool {
@@ -172,9 +187,7 @@ fn cancel_in(s:&mut State)->bool {
     write(IN_SIZE,0);write(IN_INT,XFRC);
     s.in_pending&=!1;s.in_complete&=!1;true
 }
-fn rx_words(s:&State)->u32{
-    RX_BASE+16*s.outs[1..].iter().filter(|v|v.is_some()).count() as u32
-}
+fn layout(s:&State)->Option<fifo_plan::FifoPlan>{fifo_plan::plan(s.ins.map(|c|c.map_or(0,|c|c.mps)),s.outs.map(|c|c.map_or(0,|c|c.mps)))}
 fn reset_endpoints(s:&mut State) {
     s.clear_transfer();
     modify(DCFG,0x7f<<4,0);
@@ -186,14 +199,15 @@ fn reset_endpoints(s:&mut State) {
         if s.outs[n].is_some(){modify(epreg(OUT_CTL,n),0,SNAK);}
     }
     if !flush(RX_FLUSH|TX_FLUSH|(0x10<<6)){s.fail(ControllerFault::FifoTimeout);return;}
-    let rx=rx_words(s);
+    let Some(plan)=layout(s) else{s.fail(ControllerFault::FifoTimeout);return;};
+    let rx=plan.rx;
     write(GRXFSIZ,rx);
     let mut top=rx;
     let mut mask=0;
     for n in 0..ENDPOINT_COUNT {
         if let Some(c)=s.ins[n]{
-            if top+TX_WORDS>PHYSICAL_FIFO_WORDS as u32{s.fail(ControllerFault::FifoTimeout);return;}
-            write(txsize(n),(TX_WORDS<<16)|top);top+=TX_WORDS;
+            if top+plan.tx[n]>PHYSICAL_FIFO_WORDS as u32{s.fail(ControllerFault::FifoTimeout);return;}
+            write(txsize(n),(plan.tx[n]<<16)|top);top+=plan.tx[n];
             write(epreg(IN_INT,n),0xff);
             write(epreg(IN_SIZE,n),0);
             write(epreg(IN_CTL,n),c.ctl(n)|SNAK|((n as u32)<<22));
@@ -213,7 +227,9 @@ fn receive(s:&mut State) {
         let peek=read(GRXSTSR);
         let status=(peek>>17)&15;
         let n=(peek&15) as usize;
-        if status==2 && n<ENDPOINT_COUNT && s.packets[n].present(){break;}
+        if status==2 && n<ENDPOINT_COUNT && s.packets.present(n){
+            if s.outs[n].is_some_and(Config::iso){s.packets.clear(n);s.iso_out_missed=s.iso_out_missed.saturating_add(1);}else{break;}
+        }
         let word=read(GRXSTSP);
         let n=(word&15) as usize;
         let len=((word>>4)&0x7ff) as usize;
@@ -226,10 +242,10 @@ fn receive(s:&mut State) {
         let bit=1u16<<n;
         match status {
             2|6=>{
-                let mut bytes=[0u8;64];
+                let mut bytes=[0u8;MAX_PACKET];
                 for i in (0..len).step_by(4){
                     let w=read(FIFO0).to_le_bytes();let count=(len-i).min(4);
-                    if i+count<=64{bytes[i..i+count].copy_from_slice(&w[..count]);}
+                    if i+count<=MAX_PACKET{bytes[i..i+count].copy_from_slice(&w[..count]);}
                 }
                 if len>usize::from(s.outs[n].unwrap().mps) || (status==6&&(n!=0||len!=8)){
                     s.fail(ControllerFault::UnexpectedPacket);return;
@@ -237,9 +253,9 @@ fn receive(s:&mut State) {
                 if status==6 {
                     if !cancel_in(s){return;}
                     modify(IN_CTL,STALL,0);modify(OUT_CTL,STALL,0);
-                    s.packets[0].clear();s.setup_complete=false;s.out_rearm&=!1;
-                    s.packets[0].store(Kind::Setup,&bytes[..len]);
-                }else{s.packets[n].store(Kind::Out,&bytes[..len]);}
+                    s.packets.clear(0);s.setup_complete=false;s.out_rearm&=!1;
+                    if s.packets.store(0,Kind::Setup,&bytes[..len]).is_err(){s.fail(ControllerFault::UnexpectedPacket);return;}
+                }else if s.packets.store(n,Kind::Out,&bytes[..len]).is_err(){s.fail(ControllerFault::UnexpectedPacket);return;}
             }
             3=>{s.out_rearm|=bit;write(epreg(OUT_INT,n),XFRC);}
             4 if n==0=>{s.setup_complete=true;s.out_rearm|=1;write(OUT_INT,1<<3);}
@@ -248,7 +264,55 @@ fn receive(s:&mut State) {
     }
     for n in 0..ENDPOINT_COUNT{
         let bit=1u16<<n;
-        if s.out_rearm&bit!=0&&!s.packets[n].present()&&arm_out(s,n){s.out_rearm&=!bit;}
+        if s.out_rearm&bit!=0&&s.iso_out_disable&bit==0&&!s.packets.present(n)&&arm_out(s,n){s.out_rearm&=!bit;}
+    }
+}
+// Missed isochronous frames are not reported as successful IN completions.
+// OUT abort requires global OUT NAK; continue polling the RX FIFO while
+// waiting for that condition, then disable/rearm only affected endpoints.
+fn service_iso(s:&mut State,events:u32){
+    if !cfg!(feature="experimental-isochronous"){return;}
+    if events&ISO_IN_MISS!=0{
+        write(GINTSTS,ISO_IN_MISS);
+        for n in 1..ENDPOINT_COUNT{
+            let bit=1u16<<n;let ctl=epreg(IN_CTL,n);let intr=epreg(IN_INT,n);
+            if s.ins[n].is_some_and(Config::iso)&&s.in_pending&bit!=0&&read(ctl)&EPENA!=0&&read(intr)&XFRC==0{
+                modify(ctl,0,SNAK);
+                if !wait(intr,1<<6,1<<6){s.fail(ControllerFault::FifoTimeout);return;}
+                write(intr,EPDISD);modify(ctl,0,EPDIS|SNAK);
+                if !wait(intr,EPDISD,EPDISD)||!flush(TX_FLUSH|((n as u32)<<6)){s.fail(ControllerFault::FifoTimeout);return;}
+                write(intr,EPDISD|XFRC);write(epreg(IN_SIZE,n),0);
+                s.in_pending&=!bit;s.in_complete&=!bit;s.iso_in_missed=s.iso_in_missed.saturating_add(1);
+            }
+        }
+    }
+    if events&ISO_OUT_MISS!=0{
+        write(GINTSTS,ISO_OUT_MISS);
+        let parity=(read(DSTS)>>8)&1;
+        for n in 1..ENDPOINT_COUNT{
+            if !s.outs[n].is_some_and(Config::iso){continue;}
+            let ctl=read(epreg(OUT_CTL,n));
+            if ctl&EPENA!=0&&(ctl>>16)&1==parity{s.iso_out_disable|=1<<n;}
+        }
+        if s.iso_out_disable!=0&&s.iso_disable_started.is_none(){
+            s.iso_disable_started=Some(uptime_ms());modify(DCTL,0,SET_GLOBAL_OUT_NAK);
+        }
+    }
+    if let Some(start)=s.iso_disable_started{
+        if read(GINTSTS)&GLOBAL_OUT_NAK!=0{
+            for n in 1..ENDPOINT_COUNT{
+                let bit=1u16<<n;if s.iso_out_disable&bit==0{continue;}
+                let ctl=epreg(OUT_CTL,n);let intr=epreg(OUT_INT,n);
+                if read(ctl)&EPENA!=0{
+                    write(intr,EPDISD);modify(ctl,0,SNAK|EPDIS);
+                    if !wait(intr,EPDISD,EPDISD){modify(DCTL,0,CLEAR_GLOBAL_OUT_NAK);s.fail(ControllerFault::FifoTimeout);return;}
+                }
+                write(intr,EPDISD);s.out_rearm|=bit;s.iso_out_missed=s.iso_out_missed.saturating_add(1);
+            }
+            modify(DCTL,0,CLEAR_GLOBAL_OUT_NAK);s.iso_out_disable=0;s.iso_disable_started=None;
+        }else if uptime_ms().wrapping_sub(start)>20{
+            modify(DCTL,0,CLEAR_GLOBAL_OUT_NAK);s.fail(ControllerFault::FifoTimeout);
+        }
     }
 }
 fn direction_ok(s:&State,n:usize,dir:UsbDirection)->bool{
@@ -257,12 +321,15 @@ fn direction_ok(s:&State,n:usize,dir:UsbDirection)->bool{
     match dir{UsbDirection::In=>n<=s.max_in&&(kind==0||kind==1),UsbDirection::Out=>kind==0||kind==2}
 }
 impl UsbBus for N0120Bus {
-    fn alloc_ep(&mut self,dir:UsbDirection,addr:Option<EndpointAddress>,ty:EndpointType,mps:u16,_interval:u8)->Result<EndpointAddress>{
-        // Isochronous scheduling and >64-byte packets are intentionally
-        // unsupported until qualified. Nonzero control endpoints likewise.
-        if !matches!(ty,EndpointType::Control|EndpointType::Bulk|EndpointType::Interrupt){return Err(UsbError::Unsupported);}
-        if !matches!(mps,8|16|32|64)&&ty!=EndpointType::Interrupt{return Err(UsbError::Unsupported);}
-        if mps==0||mps>64{return Err(UsbError::Unsupported);}
+    fn alloc_ep(&mut self,dir:UsbDirection,addr:Option<EndpointAddress>,ty:EndpointType,mps:u16,interval:u8)->Result<EndpointAddress>{
+        let iso=matches!(ty,EndpointType::Isochronous{..});
+        if iso{
+            if !cfg!(feature="experimental-isochronous")||interval!=1||mps==0||mps>1023{return Err(UsbError::Unsupported);}
+        }else{
+            if !matches!(ty,EndpointType::Control|EndpointType::Bulk|EndpointType::Interrupt){return Err(UsbError::Unsupported);}
+            if !matches!(mps,8|16|32|64)&&ty!=EndpointType::Interrupt{return Err(UsbError::Unsupported);}
+            if mps==0||mps>64||ty==EndpointType::Interrupt&&interval==0{return Err(UsbError::Unsupported);}
+        }
         let s=self.state.get_mut();
         let available=|n:usize|direction_ok(s,n,dir)&&(n==0)==(ty==EndpointType::Control)
             && if dir==UsbDirection::In{s.ins[n].is_none()}else{s.outs[n].is_none()};
@@ -272,6 +339,8 @@ impl UsbBus for N0120Bus {
         }else{(0..ENDPOINT_COUNT).find(|&n|available(n)).ok_or(UsbError::EndpointOverflow)?};
         let c=Some(Config{mps,ty});
         if dir==UsbDirection::In{s.ins[n]=c;}else{s.outs[n]=c;}
+        if layout(s).is_none(){if dir==UsbDirection::In{s.ins[n]=None;}else{s.outs[n]=None;}return Err(UsbError::EndpointOverflow);}
+        if dir==UsbDirection::Out{if let Err(e)=s.packets.allocate(n,mps as usize){s.outs[n]=None;return Err(e);}}
         Ok(EndpointAddress::from_parts(n,dir))
     }
     fn enable(&mut self){
@@ -293,7 +362,7 @@ impl UsbBus for N0120Bus {
         reset_endpoints(s);
         if s.fault!=ControllerFault::None{return;}
         write(GINTSTS,USBRST|ENUMDNE|SUSPEND|WAKE);
-        write(GINTMSK,EVENTS&!OEPINT);
+        write(GINTMSK,(EVENTS&!OEPINT)|if cfg!(feature="experimental-isochronous"){ISO_EVENTS}else{0});
         modify(DCTL,2,0);
     }
     fn reset(&self){self.with(|s|{if s.fault==ControllerFault::None {reset_endpoints(s);}});}
@@ -308,9 +377,10 @@ impl UsbBus for N0120Bus {
             if read(epreg(IN_CTL,n))&STALL!=0{return Err(UsbError::WouldBlock);}
             if buf.len().div_ceil(4)>((read(epreg(IN_FREE,n))&0xffff) as usize){return Err(UsbError::WouldBlock);}
             write(epreg(IN_INT,n),XFRC);
-            write(epreg(IN_SIZE,n),PKTCNT|buf.len() as u32);
+            let iso=s.ins[n].unwrap().iso();
+            write(epreg(IN_SIZE,n),PKTCNT|buf.len() as u32|if iso{1<<29}else{0});
             s.in_pending|=bit;
-            modify(epreg(IN_CTL,n),0,EPENA|CNAK);
+            if iso{modify(epreg(IN_CTL,n),FRAME_SELECT,EPENA|CNAK|next_frame_flag());}else{modify(epreg(IN_CTL,n),0,EPENA|CNAK);}
             for chunk in buf.chunks(4){let mut w=[0u8;4];w[..chunk.len()].copy_from_slice(chunk);write(fifo(n),u32::from_le_bytes(w));}
             Ok(buf.len())
         })
@@ -319,17 +389,18 @@ impl UsbBus for N0120Bus {
         self.with(|s|{
             if s.fault!=ControllerFault::None{return Err(UsbError::InvalidState);}
             if !ep.is_out()||!Self::endpoint_valid(s,ep){return Err(UsbError::InvalidEndpoint);}
-            let n=ep.index();let bit=1u16<<n;let len=s.packets[n].take(buf)?;
-            if s.out_rearm&bit!=0&&arm_out(s,n){s.out_rearm&=!bit;}
+            let n=ep.index();let bit=1u16<<n;let len=s.packets.take(n,buf)?;
+            if s.out_rearm&bit!=0&&s.iso_out_disable&bit==0&&arm_out(s,n){s.out_rearm&=!bit;}
             Ok(len)
         })
     }
     fn set_stalled(&self,ep:EndpointAddress,stalled:bool){
         self.with(|s|{
             if s.fault!=ControllerFault::None||!Self::endpoint_valid(s,ep){return;}
-            let n=ep.index();let bit=1u16<<n;let reg=epreg(if ep.is_in(){IN_CTL}else{OUT_CTL},n);
+            let n=ep.index();if (if ep.is_in(){s.ins[n]}else{s.outs[n]}).is_some_and(Config::iso){return;}
+            let bit=1u16<<n;let reg=epreg(if ep.is_in(){IN_CTL}else{OUT_CTL},n);
             modify(reg,STALL,if stalled{STALL}else if n!=0{DATA0}else{0});
-            if !stalled && ep.is_out() && !s.packets[n].present() && s.out_rearm&bit!=0&&arm_out(s,n){s.out_rearm&=!bit;}
+            if !stalled && ep.is_out() && !s.packets.present(n) && s.out_rearm&bit!=0&&s.iso_out_disable&bit==0&&arm_out(s,n){s.out_rearm&=!bit;}
         })
     }
     fn is_stalled(&self,ep:EndpointAddress)->bool{
@@ -376,6 +447,8 @@ impl UsbBus for N0120Bus {
             // Drain queued OUT/SETUP statuses before interpreting IN completion.
             receive(s);
             if s.fault!=ControllerFault::None{return PollResult::None;}
+            service_iso(s,events);
+            if s.fault!=ControllerFault::None{return PollResult::None;}
             let mut out=0u16;
             for n in 0..ENDPOINT_COUNT{
                 let bit=1u16<<n;
@@ -383,9 +456,9 @@ impl UsbBus for N0120Bus {
                     write(epreg(IN_INT,n),XFRC);
                     if s.in_pending&bit!=0{s.in_pending&=!bit;s.in_complete|=bit;}
                 }
-                if s.packets[n].kind()==Some(Kind::Out){out|=bit;}
+                if s.packets.kind(n)==Some(Kind::Out){out|=bit;}
             }
-            let setup=s.packets[0].kind()==Some(Kind::Setup)&&s.setup_complete;
+            let setup=s.packets.kind(0)==Some(Kind::Setup)&&s.setup_complete;
             if setup{s.in_complete&=!1;}
             let complete=core::mem::take(&mut s.in_complete);
             if setup||out!=0||complete!=0{

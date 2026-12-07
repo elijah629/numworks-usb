@@ -101,3 +101,7 @@ Dual licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your 
 ## Device lifecycle and capabilities
 
 See [capability boundaries](docs/capabilities.md). `DeviceOptions` allows 8/16/32/64-byte EP0 and opt-in remote wakeup. `UsbDevice::force_reset()` schedules a 100 ms soft detach; keep servicing until re-enumeration. The `remote_wakeup` wrapper requires host permission and suspended state. Both are experimental pending physical qualification.
+
+### Experimental ISO transfers
+
+Enable `experimental-isochronous` to allocate full-speed isochronous endpoints, 1–1023 bytes and `bInterval=1`. Shared RX storage and dedicated TX FIFO capacities are checked before allocation. Missed frames are counted by `Bus::isochronous_misses()`, not retransmitted. Other intervals are rejected, and timing/abort behavior needs physical qualification. Keep servicing and avoid display refresh/sleep during streaming.
