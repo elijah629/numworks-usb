@@ -34,7 +34,7 @@ mod fifo_plan;
 #[cfg(all(feature = "n0120", target_arch = "arm", target_os = "none"))]
 pub use peripheral::{build_device, build_device_with_options, DeviceOptions, remote_wakeup, is_plugged, service, Bus, ServiceReport, SERVICE_BUDGET};
 #[cfg(all(feature = "n0120", target_arch = "arm", target_os = "none"))]
-pub use driver::ControllerFault;
+pub use driver::{ControllerFault,ControllerInitStage};
 #[cfg(all(feature = "n0120", target_arch = "arm", target_os = "none"))]
 pub use session::{InitStage, Session};
 #[cfg(all(feature = "n0120", target_arch = "arm", target_os = "none"))]
