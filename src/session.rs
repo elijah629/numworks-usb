@@ -10,6 +10,7 @@ pub enum InitStage { SaveRegister(u32), DisableInterruptOutput, AllocateBus }
 /// Not a guaranteed firmware USB handoff.
 pub struct Session {
     saved: [u32; 12],
+    saved_tx: [u32; ENDPOINT_COUNT-1],
     pre: Preflight,
     restored: bool,
     // Do not send or share the session across contexts.
@@ -37,8 +38,9 @@ impl Session {
         // Recheck after any diagnostic UI delay.
         if unsafe { peripheral::is_plugged() } { return Err(PreflightError::CableConnected); }
         diagnostics::preflight().validate()?;
+        let saved_tx=core::array::from_fn(|i| peripheral::read(0x104+4*i as u32));
         peripheral::modify(0x008, 1, 0);
-        Ok(Self { saved, pre, restored: false, _not_send_sync: core::marker::PhantomData })
+        Ok(Self { saved, saved_tx, pre, restored: false, _not_send_sync: core::marker::PhantomData })
     }
     pub const fn preflight(&self) -> Preflight { self.pre }
 
@@ -53,7 +55,7 @@ impl Session {
         &mut self,
         run: impl for<'a> FnOnce(&'a UsbBusAllocator<Bus>) -> R,
     ) -> R {
-        let bus = N0120Bus::new(self.pre.stock_trdt());
+        let bus = N0120Bus::new(self.pre.stock_trdt(), peripheral::read(0x044), ((self.pre.hwcfg4>>26)&15) as usize);
         run(&bus)
     }
 
@@ -75,6 +77,7 @@ impl Session {
                 peripheral::write(SAVE_REGS[i], self.saved[i]);
             }
         }
+        for (i,&v) in self.saved_tx.iter().enumerate(){peripheral::write(0x104+4*i as u32,v);}
         peripheral::write(0x008, self.saved[0]);
         self.restored = true;
     }
