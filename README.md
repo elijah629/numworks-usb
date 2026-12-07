@@ -61,7 +61,7 @@ This is an API sketch: `MyClass`, IDs and the exit condition are application-pro
 - `packet.rs`: owned receive packet and desktop unit tests.
 - `usb_device`: re-export of the standard USB stack for custom classes.
 
-Uses a native N0120 controller backend and unmodified `usb-device 0.3.2`; no allocator, RCC/MPU access, or firmware modification. The N0120 controller is an HS core running with its internal **12 Mbit/s full-speed PHY**. Only EP0 is allocated currently. CDC-ACM and bulk endpoints are future work.
+Uses a native N0120 controller backend and unmodified `usb-device 0.3.2`; no allocator, RCC/MPU access, or firmware modification. The N0120 controller is an HS core running with its internal **12 Mbit/s full-speed PHY**. Supports EP0 plus full-speed bulk and interrupt endpoints 1–8 as permitted by GHWCFG1/GHWCFG4. Isochronous and nonzero control endpoints are deliberately rejected. Nonzero endpoints require hardware validation.
 
 ## Safety and known limitations
 
@@ -69,7 +69,7 @@ This API is deliberately unsafe at the hardware ownership boundary. Back up calc
 
 1. Epsilon's public app API does not establish exclusive controller ownership. The observed synchronous app dispatch is not a proof that the kernel never accesses USB.
 2. The native driver keeps IRQ output disabled throughout initialization and bounds reset/FIFO waits, reporting controller faults. A fault can hang/reset the calculator.
-3. Endpoint buffers are owned by the bus and sized for the currently supported full-speed EP0. No artificial static reference is created.
+3. Endpoint buffers are owned by the bus and sized for full-speed control, bulk and interrupt packets. No artificial static reference is created.
 4. Per-bus atomic exclusion serializes driver accesses and fails closed on reentry. It does not mask interrupts or authorize concurrent firmware access.
 5. Normal cleanup restores selected global registers, not all endpoint/FIFO state. Verify normal Epsilon USB discovery after exiting.
 6. The controller inherits stock turnaround timing (TRDT=5 observed); actual AHB frequency and power-state behavior remain unknown.
@@ -82,7 +82,7 @@ Use `service()` instead of a single raw `UsbDevice::poll()` before application w
 
 ## Qualification
 
-Hardware test application: [numworks-memory-test](https://github.com/elijah629/numworks-memory-test). It exercises detached initialization cycles, randomized control transfers, polling tolerance, host reopen, register comparisons and endpoint guards. See [hardware notes](docs/hardware.md) and [qualification plan](docs/qualification.md). Physical hot-plug, suspend/resume, true stack high-water measurement, stock firmware coexistence, multiple firmware revisions and nonzero endpoints remain unverified.
+Hardware test application: [numworks-memory-test](https://github.com/elijah629/numworks-memory-test). It exercises detached initialization cycles, randomized control transfers, polling tolerance, host reopen, register comparisons and endpoint guards. See [hardware notes](docs/hardware.md) and [qualification plan](docs/qualification.md). Physical hot-plug, suspend/resume, true stack high-water measurement, stock firmware coexistence, multiple firmware revisions and nonzero endpoint hardware operation remain unverified.
 
 Desktop pure tests:
 
