@@ -91,6 +91,8 @@ struct State {
     in_complete:u16,
     setup_complete:bool,
     control_in:bool,
+    control_requested:u16,
+    control_written:u16,
     out_rearm:u16,
     fault:ControllerFault,
     ins:[Option<Config>;ENDPOINT_COUNT],
@@ -108,13 +110,13 @@ struct State {
 }
 impl State {
     fn new(trdt:u32,directions:u32,max_in:usize)->Self {
-        Self {packets:Bank::new(),iso_in_missed:0,iso_out_missed:0,iso_out_disable:0,iso_disable_started:None,in_pending:0,in_complete:0,setup_complete:false,control_in:false,out_rearm:0,
+        Self {packets:Bank::new(),iso_in_missed:0,iso_out_missed:0,iso_out_disable:0,iso_disable_started:None,in_pending:0,in_complete:0,setup_complete:false,control_in:false,control_requested:0,control_written:0,out_rearm:0,
             fault:ControllerFault::None,ins:[None;ENDPOINT_COUNT],outs:[None;ENDPOINT_COUNT],directions,max_in,trdt,reconnect_at:None,suspended_at:None,remote_signaled:false,configured:false,attached:false,fifo_total:0,init_trace:None}
     }
     fn clear_transfer(&mut self) {
         self.packets.clear_all();self.iso_out_disable=0;self.iso_disable_started=None;
         self.in_pending=0; self.in_complete=0;
-        self.setup_complete=false; self.control_in=false; self.out_rearm=0;
+        self.setup_complete=false; self.control_in=false;self.control_requested=0;self.control_written=0; self.out_rearm=0;
     }
     fn fail(&mut self,fault:ControllerFault) {
         self.fault=fault;self.attached=false;
@@ -207,39 +209,21 @@ fn arm_out(s:&State,n:usize)->bool {
     if c.iso(){modify(ctl,FRAME_SELECT,EPENA|CNAK|next_frame_flag());}else{modify(ctl,0,EPENA|CNAK);}
     true
 }
-// A new SETUP aborts the old control transfer. On this DWC2, an
-// armed EP0 IN transaction can remain enabled after an early OUT status
-// stage (including usb-device's speculative terminating ZLP). Flushing
-// its FIFO alone does not retire the transaction. NAK, disable, flush,
-// and clear its completion before handing the new request to usb-device.
+// EP0 is special: do not use the nonzero-endpoint EPDIS sequence.
+// Follow Epsilon's NAK-effective / FIFO flush / packet-count reset
+// sequence when an earlier control IN transaction is still outstanding.
 fn cancel_in(s:&mut State)->bool {
-    let active=read(IN_CTL)&EPENA!=0;
-    let queued=read(IN_SIZE)&PKTCNT!=0||s.in_pending&1!=0;
-    if active||queued{
+    let queued=read(IN_SIZE)&PKTCNT!=0;
+    if queued{
         modify(IN_CTL,0,SNAK);
-        if active && read(IN_CTL)&EPENA!=0{
-            // Wait until either the endpoint is NAK-effective or the
-            // previous transaction has completed on its own.
-            let mut ready=false;
-            for _ in 0..WAIT_LIMIT{
-                if read(IN_CTL)&EPENA==0||read(IN_INT)&(1<<6)!=0{ready=true;break;}
-                core::hint::spin_loop();
-            }
-            if !ready{s.fail(ControllerFault::FifoTimeout);return false;}
-            if read(IN_CTL)&EPENA!=0{
-                write(IN_INT,EPDISD);
-                modify(IN_CTL,0,EPDIS|SNAK);
-                let mut disabled=false;
-                for _ in 0..WAIT_LIMIT{
-                    if read(IN_CTL)&EPENA==0||read(IN_INT)&EPDISD!=0{disabled=true;break;}
-                    core::hint::spin_loop();
-                }
-                if !disabled{s.fail(ControllerFault::FifoTimeout);return false;}
-            }
+        let mut ready=false;
+        for _ in 0..WAIT_LIMIT{
+            if read(IN_SIZE)&PKTCNT==0||read(IN_INT)&(1<<6)!=0{ready=true;break;}
+            core::hint::spin_loop();
         }
-        if !flush(TX_FLUSH){s.fail(ControllerFault::FifoTimeout);return false;}
+        if !ready||!flush(TX_FLUSH){s.fail(ControllerFault::FifoTimeout);return false;}
     }
-    write(IN_SIZE,0);write(IN_INT,XFRC|EPDISD|(1<<6));
+    write(IN_SIZE,0);write(IN_INT,XFRC|(1<<6));
     s.in_pending&=!1;s.in_complete&=!1;true
 }
 fn layout(s:&State)->Option<fifo_plan::FifoPlan>{fifo_plan::plan(s.ins.map(|c|c.map_or(0,|c|c.mps)),s.outs.map(|c|c.map_or(0,|c|c.mps)))}
@@ -375,7 +359,7 @@ fn receive(s:&mut State) {
                 if status==6 {
                     if !cancel_in(s){return;}
                     modify(IN_CTL,STALL,0);modify(OUT_CTL,STALL,0);
-                    s.packets.clear(0);s.setup_complete=false;s.control_in=bytes[0]&0x80!=0;s.out_rearm&=!1;
+                    s.packets.clear(0);s.setup_complete=false;s.control_in=bytes[0]&0x80!=0;s.control_requested=u16::from_le_bytes([bytes[6],bytes[7]]);s.control_written=0;s.out_rearm&=!1;
                     if s.packets.store(0,Kind::Setup,&bytes[..len]).is_err(){s.fail(ControllerFault::UnexpectedPacket);return;}
                 }else{
                     // A zero-length OUT after an IN request is its status
@@ -523,11 +507,18 @@ impl UsbBus for N0120Bus {
             if buf.len()>usize::from(s.ins[n].unwrap().mps){return Err(UsbError::BufferOverflow);}
             if s.in_pending&bit!=0 || read(epreg(IN_SIZE,n))&pktmask(n)!=0{return Err(UsbError::WouldBlock);}
             if read(epreg(IN_CTL,n))&STALL!=0{return Err(UsbError::WouldBlock);}
+            // usb-device 0.3.2 queues a ZLP when the final data chunk is
+            // exactly MPS, even when it has already supplied wLength.
+            // USB control IN needs no terminating ZLP in that case. Accept
+            // the software request without arming hardware or inventing an
+            // IN completion; the host's status OUT closes the transfer.
+            if n==0&&s.control_in&&buf.is_empty()&&s.control_requested!=0&&s.control_written>=s.control_requested{return Ok(0);}
             if buf.len().div_ceil(4)>((read(epreg(IN_FREE,n))&0xffff) as usize){return Err(UsbError::WouldBlock);}
             write(epreg(IN_INT,n),XFRC);
             let iso=s.ins[n].unwrap().iso();
             write(epreg(IN_SIZE,n),PKTCNT|buf.len() as u32|if iso{1<<29}else{0});
             s.in_pending|=bit;
+            if n==0&&s.control_in{s.control_written=s.control_written.saturating_add(buf.len() as u16);}
             if iso{modify(epreg(IN_CTL,n),FRAME_SELECT,EPENA|CNAK|next_frame_flag());}else{modify(epreg(IN_CTL,n),0,EPENA|CNAK);}
             for chunk in buf.chunks(4){let mut w=[0u8;4];w[..chunk.len()].copy_from_slice(chunk);write(fifo(n),u32::from_le_bytes(w));}
             Ok(buf.len())
