@@ -12,3 +12,7 @@ The DWC2 register interface and sequences are informed by the earlier verified h
 - Keep standard usb-device address quirk, stall handling, descriptors, classes and control-transfer processing.
 
 New controller implementation is **not hardware-qualified**. The previous backend is available through Git history. No arbitrary sleep or polling gap is guaranteed. Check enumeration, zero-length and multi-packet transfers, delayed polling, detach, and Epsilon coexistence before enabling additional endpoints.
+
+## Multi-endpoint extension
+
+EP0 control plus endpoint numbers 1–8, independent IN/OUT allocation where the hardware direction map permits. Full-speed bulk MPS 8/16/32/64 and interrupt MPS 1–64. One owned RX packet per endpoint, per-endpoint IN completion masks, dedicated TX FIFO allocation, shared RX capacity scaled by allocated OUT endpoints. Worst-case reservation 400 of 952 words. Device descriptors use the standard usb-device 256-byte control buffer feature. Nonzero control and isochronous transfers are explicitly unsupported (the latter needs frame-aware scheduling and larger packets). GHWCFG1 is read before allocation; dedicated FIFO support is required. Nonzero TX FIFO configuration registers are saved/restored, but endpoint transfer state restoration remains unverified. No physical transfer success claimed yet.
