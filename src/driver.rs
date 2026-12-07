@@ -4,7 +4,7 @@
 //! N0120 configuration; see docs/driver.md.
 use core::{cell::UnsafeCell, sync::atomic::{AtomicBool, Ordering}};
 use usb_device::{bus::{PollResult, UsbBus, UsbBusAllocator}, endpoint::{EndpointAddress, EndpointType}, UsbDirection, UsbError, Result};
-use crate::{model::*, peripheral::{read, write, modify}, packet::{Packet, Kind}};
+use crate::{model::*, peripheral::{read, write, modify, uptime_ms}, packet::{Packet, Kind}};
 
 const GAHBCFG:u32=0x008;
 const GUSBCFG:u32=0x00c;
@@ -61,7 +61,7 @@ fn txsize(n:usize)->u32{if n==0{GNPTXFSIZ}else{0x100+4*n as u32}}
 fn pktmask(n:usize)->u32{if n==0{PKTCNT}else{0x3ff<<19}}
 #[derive(Clone,Copy)]
 struct Config{mps:u16,ty:EndpointType}
-impl Config{fn ctl(self,n:usize)->u32{if n==0{0}else{ACTIVE|DATA0|((self.ty.to_bm_attributes() as u32&3)<<18)|u32::from(self.mps)}}}
+impl Config{fn ctl(self,n:usize)->u32{if n==0{match self.mps{64=>0,32=>1,16=>2,_=>3}}else{ACTIVE|DATA0|((self.ty.to_bm_attributes() as u32&3)<<18)|u32::from(self.mps)}}}
 
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -80,11 +80,14 @@ struct State {
     directions:u32,
     max_in:usize,
     trdt:u32,
+    reconnect_at:Option<u32>,
+    suspended_at:Option<u32>,
+    remote_signaled:bool,
 }
 impl State {
     fn new(trdt:u32,directions:u32,max_in:usize)->Self {
         Self {packets:core::array::from_fn(|_|Packet::new()),in_pending:0,in_complete:0,setup_complete:false,out_rearm:0,
-            fault:ControllerFault::None,ins:[None;ENDPOINT_COUNT],outs:[None;ENDPOINT_COUNT],directions,max_in,trdt}
+            fault:ControllerFault::None,ins:[None;ENDPOINT_COUNT],outs:[None;ENDPOINT_COUNT],directions,max_in,trdt,reconnect_at:None,suspended_at:None,remote_signaled:false}
     }
     fn clear_transfer(&mut self) {
         for p in &mut self.packets{p.clear();}
@@ -93,8 +96,9 @@ impl State {
     }
     fn fail(&mut self,fault:ControllerFault) {
         self.fault=fault;
+        self.reconnect_at=None;self.suspended_at=None;self.remote_signaled=false;
         self.clear_transfer();
-        modify(DCTL,0,2);
+        modify(DCTL,1,2);
         write(GINTMSK,0);
         modify(GAHBCFG,1,0);
     }
@@ -122,6 +126,22 @@ impl N0120Bus {
     }
     pub fn endpoint_guards_intact(&self)->bool {self.with(|s|s.packets.iter().all(Packet::guards_intact))}
     pub fn fault(&self)->ControllerFault {self.with(|s|s.fault)}
+    /// Device-level wakeup eligibility is checked by the public wrapper.
+    pub(crate) fn signal_remote_wakeup(&self)->Result<()> {
+        self.with(|s|{
+            if s.fault!=ControllerFault::None||s.reconnect_at.is_some()||s.remote_signaled||read(DSTS)&1==0{return Err(UsbError::InvalidState);}
+            let since=s.suspended_at.ok_or(UsbError::InvalidState)?;
+            if uptime_ms().wrapping_sub(since)<5{return Err(UsbError::WouldBlock);}
+            s.remote_signaled=true;
+            modify(DCTL,0,1);
+            let start=uptime_ms();let mut elapsed=false;
+            // Keep the PHY clock live. Use the known Epsilon monotonic SVC,
+            // not firmware sleep. Clear RWUSIG even on a stalled timer.
+            for _ in 0..100_000{if uptime_ms().wrapping_sub(start)>=2{elapsed=true;break;}core::hint::spin_loop();}
+            modify(DCTL,1,0);
+            if elapsed{Ok(())}else{Err(UsbError::InvalidState)}
+        })
+    }
     fn endpoint_valid(s:&State,ep:EndpointAddress)->bool {
         ep.index()<ENDPOINT_COUNT && if ep.is_in(){s.ins[ep.index()].is_some()}else{s.outs[ep.index()].is_some()}
     }
@@ -242,7 +262,7 @@ impl UsbBus for N0120Bus {
         // unsupported until qualified. Nonzero control endpoints likewise.
         if !matches!(ty,EndpointType::Control|EndpointType::Bulk|EndpointType::Interrupt){return Err(UsbError::Unsupported);}
         if !matches!(mps,8|16|32|64)&&ty!=EndpointType::Interrupt{return Err(UsbError::Unsupported);}
-        if mps==0||mps>64||ty==EndpointType::Control&&mps!=64{return Err(UsbError::Unsupported);}
+        if mps==0||mps>64{return Err(UsbError::Unsupported);}
         let s=self.state.get_mut();
         let available=|n:usize|direction_ok(s,n,dir)&&(n==0)==(ty==EndpointType::Control)
             && if dir==UsbDirection::In{s.ins[n].is_none()}else{s.outs[n].is_none()};
@@ -280,7 +300,7 @@ impl UsbBus for N0120Bus {
     fn set_device_address(&self,addr:u8){self.with(|s|{if s.fault==ControllerFault::None{modify(DCFG,0x7f<<4,(u32::from(addr)&0x7f)<<4);}});}
     fn write(&self,ep:EndpointAddress,buf:&[u8])->Result<usize>{
         self.with(|s|{
-            if s.fault!=ControllerFault::None{return Err(UsbError::InvalidState);}
+            if s.fault!=ControllerFault::None||s.reconnect_at.is_some(){return Err(UsbError::InvalidState);}
             if !ep.is_in()||!Self::endpoint_valid(s,ep){return Err(UsbError::InvalidEndpoint);}
             let n=ep.index();let bit=1u16<<n;
             if buf.len()>usize::from(s.ins[n].unwrap().mps){return Err(UsbError::BufferOverflow);}
@@ -315,15 +335,32 @@ impl UsbBus for N0120Bus {
     fn is_stalled(&self,ep:EndpointAddress)->bool{
         self.with(|s|!Self::endpoint_valid(s,ep)||read(epreg(if ep.is_in(){IN_CTL}else{OUT_CTL},ep.index()))&STALL!=0)
     }
-    fn suspend(&self){} // No clock gating in unprivileged NWA.
-    fn resume(&self){}
+    fn suspend(&self){self.with(|s|{if s.suspended_at.is_none(){s.suspended_at=Some(uptime_ms());s.remote_signaled=false;}});}
+    fn resume(&self){self.with(|s|{s.suspended_at=None;s.remote_signaled=false;modify(DCTL,1,0);});}
+    /// Schedule a real detach for at least 100 ms. Continued polling is
+    /// required to reconnect; the host will then reset and enumerate.
+    fn force_reset(&self)->Result<()> {
+        self.with(|s|{
+            if s.fault!=ControllerFault::None{return Err(UsbError::InvalidState);}
+            if s.reconnect_at.is_some(){return Err(UsbError::WouldBlock);}
+            modify(DCTL,1,2);s.clear_transfer();s.suspended_at=None;s.remote_signaled=false;
+            s.reconnect_at=Some(uptime_ms());Ok(())
+        })
+    }
     fn poll(&self)->PollResult{
         self.with(|s|{
             if s.fault!=ControllerFault::None{return PollResult::None;}
+            if let Some(start)=s.reconnect_at{
+                if uptime_ms().wrapping_sub(start)<100{return PollResult::None;}
+                reset_endpoints(s);s.reconnect_at=None;
+                if s.fault!=ControllerFault::None{return PollResult::None;}
+                write(GINTSTS,USBRST|ENUMDNE|SUSPEND|WAKE);
+                modify(DCTL,2,0);return PollResult::None;
+            }
             let events=read(GINTSTS);
             if events&USBRST!=0{
                 write(GINTSTS,USBRST);
-                s.clear_transfer();
+                s.clear_transfer();s.suspended_at=None;s.remote_signaled=false;
                 // Let usb-device reset its state after speed enumeration.
                 modify(DCFG,0x7f<<4,0);
                 if !flush(RX_FLUSH|TX_FLUSH|(0x10<<6)){s.fail(ControllerFault::FifoTimeout);return PollResult::None;}
@@ -335,7 +372,7 @@ impl UsbBus for N0120Bus {
                 modify(GUSBCFG,15<<10,s.trdt<<10);
                 return PollResult::Reset;
             }
-            if events&WAKE!=0{write(GINTSTS,WAKE);return PollResult::Resume;}
+            if events&WAKE!=0 || (s.suspended_at.is_some()&&read(DSTS)&1==0){write(GINTSTS,WAKE);s.suspended_at=None;s.remote_signaled=false;return PollResult::Resume;}
             // Drain queued OUT/SETUP statuses before interpreting IN completion.
             receive(s);
             if s.fault!=ControllerFault::None{return PollResult::None;}
@@ -354,7 +391,7 @@ impl UsbBus for N0120Bus {
             if setup||out!=0||complete!=0{
                 return PollResult::Data{ep_setup:setup as u16,ep_out:out,ep_in_complete:complete};
             }
-            if events&SUSPEND!=0{write(GINTSTS,SUSPEND);return PollResult::Suspend;}
+            if events&SUSPEND!=0{write(GINTSTS,SUSPEND);s.suspended_at=Some(uptime_ms());s.remote_signaled=false;return PollResult::Suspend;}
             PollResult::None
         })
     }

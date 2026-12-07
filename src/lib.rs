@@ -13,6 +13,8 @@ compile_error!("select a supported calculator model: n0120");
 
 #[cfg(feature = "n0120")]
 pub mod model;
+#[cfg(feature = "n0120")]
+pub mod capabilities;
 
 #[cfg(all(feature = "n0120", target_arch = "arm", target_os = "none"))]
 mod peripheral;
@@ -26,7 +28,7 @@ mod driver;
 mod packet;
 
 #[cfg(all(feature = "n0120", target_arch = "arm", target_os = "none"))]
-pub use peripheral::{build_device, is_plugged, service, Bus, ServiceReport, SERVICE_BUDGET};
+pub use peripheral::{build_device, build_device_with_options, DeviceOptions, remote_wakeup, is_plugged, service, Bus, ServiceReport, SERVICE_BUDGET};
 #[cfg(all(feature = "n0120", target_arch = "arm", target_os = "none"))]
 pub use driver::ControllerFault;
 #[cfg(all(feature = "n0120", target_arch = "arm", target_os = "none"))]

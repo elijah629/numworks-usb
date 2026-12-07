@@ -1,9 +1,17 @@
 //! Hardware adapter. Never access arbitrary peripheral addresses.
 use crate::model::*;
 use crate::driver::N0120Bus;
-use usb_device::{class::UsbClass, bus::UsbBusAllocator, device::{UsbDevice, UsbDeviceBuilder, UsbRev, UsbVidPid}};
+use usb_device::{UsbError, class::UsbClass, bus::UsbBusAllocator, device::{UsbDevice, UsbDeviceBuilder, UsbDeviceState, UsbRev, UsbVidPid}};
 
 pub type Bus = N0120Bus;
+
+// SVC 48 returns a uint64_t in r0/r1. Low 32 bits suffice for bounded
+// wrap-safe intervals; the pinned Epsilon ABI is part of Session's contract.
+pub(crate) fn uptime_ms()->u32 {
+    let low:u32;
+    unsafe{core::arch::asm!("svc {number}",number=const TIMING_MILLIS_SVC,lateout("r0") low,lateout("r1") _,clobber_abi("C"));}
+    low
+}
 
 pub(crate) fn read(offset: u32) -> u32 {
     // All callers use fixed, known USB offsets on the selected board.
@@ -38,13 +46,32 @@ pub unsafe fn is_plugged() -> bool {
 /// Must be called exactly once per live scoped session with its allocator.
 /// The caller owns the peripheral and must provide an appropriate VID/PID.
 pub unsafe fn build_device(bus: &UsbBusAllocator<Bus>, vid_pid: UsbVidPid) -> UsbDevice<'_, Bus> {
+    unsafe { build_device_with_options(bus,vid_pid,DeviceOptions::default()) }.expect("valid default device options")
+}
+
+/// Opt in to a different EP0 size or USB remote wakeup advertisement.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct DeviceOptions{pub ep0_packet_size:u8,pub remote_wakeup:bool}
+impl Default for DeviceOptions{fn default()->Self{Self{ep0_packet_size:EP0_PACKET_BYTES,remote_wakeup:false}}}
+/// # Safety
+/// Same session, hardware ownership, and identifier contract as build_device.
+pub unsafe fn build_device_with_options(bus:&UsbBusAllocator<Bus>,vid_pid:UsbVidPid,options:DeviceOptions)->usb_device::Result<UsbDevice<'_,Bus>> {
     let device = UsbDeviceBuilder::new(bus, vid_pid)
         .usb_rev(UsbRev::Usb200)
-        .max_packet_size_0(EP0_PACKET_BYTES)
-        .expect("valid EP0 packet size")
+        .supports_remote_wakeup(options.remote_wakeup)
+        .max_packet_size_0(options.ep0_packet_size)
+        .map_err(|_|UsbError::Unsupported)?
         .build();
     modify(0x008, 1, 0);
-    device
+    Ok(device)
+}
+
+/// Signal remote wakeup only after the host has enabled the feature and
+/// the device has entered USB suspend. The controller enforces >=5 ms
+/// suspend and attempts a 2 ms resume pulse. Requires physical validation.
+pub fn remote_wakeup(device:&UsbDevice<'_,Bus>)->usb_device::Result<()> {
+    if device.state()!=UsbDeviceState::Suspend||!device.remote_wakeup_enabled(){return Err(UsbError::InvalidState);}
+    device.bus().signal_remote_wakeup()
 }
 
 /// Maximum number of controller poll calls per service turn. Controller waits also use finite iteration budgets.

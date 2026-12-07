@@ -17,6 +17,7 @@ pub const PHYSICAL_FIFO_WORDS: usize = 952;
 // Zero is the telemetry sentinel for an unspecified clock frequency.
 pub const DRIVER_AHB_HZ: u32 = 0;
 pub const USB_PLUGGED_SVC: u8 = 52;
+pub const TIMING_MILLIS_SVC: u8 = 48;
 
 /// Snapshot of the registers required for preflight.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
