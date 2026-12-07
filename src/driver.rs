@@ -2,7 +2,7 @@
 //! Standard requests, descriptors and transfer state are owned by usb-device.
 //! Hardware sequences based on the DWC2 register interface and observed
 //! N0120 configuration; see docs/driver.md.
-use core::{cell::UnsafeCell, sync::atomic::{AtomicBool, Ordering}};
+use core::{cell::UnsafeCell, sync::atomic::{AtomicU32, Ordering}};
 use usb_device::{bus::{PollResult, UsbBus, UsbBusAllocator}, endpoint::{EndpointAddress, EndpointType}, UsbDirection, UsbError, Result};
 use crate::{model::*, peripheral::{read, write, modify, uptime_ms}, packet::Kind, rx_bank::{Bank,MAX_PACKET}, fifo_plan};
 
@@ -101,12 +101,13 @@ struct State {
     suspended_at:Option<u32>,
     remote_signaled:bool,
     configured:bool,
+    attached:bool,
     init_trace:Option<fn(ControllerInitStage)>,
 }
 impl State {
     fn new(trdt:u32,directions:u32,max_in:usize)->Self {
         Self {packets:Bank::new(),iso_in_missed:0,iso_out_missed:0,iso_out_disable:0,iso_disable_started:None,in_pending:0,in_complete:0,setup_complete:false,out_rearm:0,
-            fault:ControllerFault::None,ins:[None;ENDPOINT_COUNT],outs:[None;ENDPOINT_COUNT],directions,max_in,trdt,reconnect_at:None,suspended_at:None,remote_signaled:false,configured:false,init_trace:None}
+            fault:ControllerFault::None,ins:[None;ENDPOINT_COUNT],outs:[None;ENDPOINT_COUNT],directions,max_in,trdt,reconnect_at:None,suspended_at:None,remote_signaled:false,configured:false,attached:false,init_trace:None}
     }
     fn clear_transfer(&mut self) {
         self.packets.clear_all();self.iso_out_disable=0;self.iso_disable_started=None;
@@ -114,7 +115,7 @@ impl State {
         self.setup_complete=false; self.out_rearm=0;
     }
     fn fail(&mut self,fault:ControllerFault) {
-        self.fault=fault;
+        self.fault=fault;self.attached=false;
         self.reconnect_at=None;self.suspended_at=None;self.remote_signaled=false;
         self.clear_transfer();
         modify(DCTL,1,2);
@@ -125,20 +126,20 @@ impl State {
 
 /// The only hardware backend. Creation is restricted to a preflighted session.
 /// All shared state and register accesses are serialized by this bus's lock.
-pub struct N0120Bus { locked:AtomicBool, state:UnsafeCell<State> }
+pub struct N0120Bus { locked:AtomicU32, state:UnsafeCell<State> }
 // SAFETY: every shared access to State and the controller is protected by
 // the private atomic exclusion guard. Session construction separately
 // requires exclusive ownership of the physical peripheral.
 unsafe impl Sync for N0120Bus {}
-struct Unlock<'a>(&'a AtomicBool);
-impl Drop for Unlock<'_> { fn drop(&mut self){self.0.store(false,Ordering::Release);} }
+struct Unlock<'a>(&'a AtomicU32);
+impl Drop for Unlock<'_> { fn drop(&mut self){self.0.store(0,Ordering::Release);} }
 impl N0120Bus {
     pub(crate) fn new(trdt:u32,directions:u32,max_in:usize,trace:Option<fn(ControllerInitStage)>)->UsbBusAllocator<Self> {
         let mut state=State::new(trdt,directions,max_in);state.init_trace=trace;
-        UsbBusAllocator::new(Self {locked:AtomicBool::new(false),state:UnsafeCell::new(state)})
+        UsbBusAllocator::new(Self {locked:AtomicU32::new(0),state:UnsafeCell::new(state)})
     }
     fn with<R>(&self,f:impl FnOnce(&mut State)->R)->R {
-        assert!(self.locked.compare_exchange(false,true,Ordering::Acquire,Ordering::Relaxed).is_ok(),
+        assert!(self.locked.compare_exchange(0,1,Ordering::Acquire,Ordering::Relaxed).is_ok(),
             "reentrant USB controller access");
         let _guard=Unlock(&self.locked);
         // SAFETY: exclusive access until guard drops; no reference escapes.
@@ -156,7 +157,7 @@ impl N0120Bus {
         });
     }
     pub fn isochronous_misses(&self)->(u32,u32){self.with(|s|(s.iso_in_missed,s.iso_out_missed))}
-    pub(crate) fn pending_events(&self)->bool{self.with(|s|s.fault==ControllerFault::None&&s.reconnect_at.is_none()&&(read(GINTSTS)&((EVENTS&!OEPINT)|if cfg!(feature="experimental-isochronous"){ISO_EVENTS}else{0})!=0||s.iso_disable_started.is_some()))}
+    pub(crate) fn pending_events(&self)->bool{self.with(|s|s.fault==ControllerFault::None&&s.attached&&s.reconnect_at.is_none()&&(read(GINTSTS)&((EVENTS&!OEPINT)|if cfg!(feature="experimental-isochronous"){ISO_EVENTS}else{0})!=0||s.iso_disable_started.is_some()))}
     pub fn fault(&self)->ControllerFault {self.with(|s|s.fault)}
     /// Device-level wakeup eligibility is checked by the public wrapper.
     pub(crate) fn signal_remote_wakeup(&self)->Result<()> {
@@ -432,8 +433,10 @@ fn initialize(s:&mut State){
         if s.fault!=ControllerFault::None{return;}
         write(GINTSTS,USBRST|ENUMDNE|SUSPEND|WAKE);
         write(GINTMSK,(EVENTS&!OEPINT)|if cfg!(feature="experimental-isochronous"){ISO_EVENTS}else{0});
+        // Stay soft-disconnected through allocator finalization. The
+        // first poll with a present cable attaches the initialized core.
         mark(ControllerInitStage::Connect);
-        modify(DCTL,2,0);
+        s.attached=false;
         mark(ControllerInitStage::Ready);
 }
 impl UsbBus for N0120Bus {
@@ -514,7 +517,7 @@ impl UsbBus for N0120Bus {
         self.with(|s|{
             if s.fault!=ControllerFault::None{return Err(UsbError::InvalidState);}
             if s.reconnect_at.is_some(){return Err(UsbError::WouldBlock);}
-            modify(DCTL,1,2);s.clear_transfer();s.configured=false;s.suspended_at=None;s.remote_signaled=false;
+            modify(DCTL,1,2);s.attached=false;s.clear_transfer();s.configured=false;s.suspended_at=None;s.remote_signaled=false;
             s.reconnect_at=Some(uptime_ms());Ok(())
         })
     }
@@ -525,6 +528,12 @@ impl UsbBus for N0120Bus {
                 if uptime_ms().wrapping_sub(start)<100{return PollResult::None;}
                 s.reconnect_at=None;
                 initialize(s);return PollResult::None;
+            }
+            if !s.attached {
+                // Session already requires this exact firmware VBUS ABI.
+                if !unsafe { crate::peripheral::is_plugged() } {return PollResult::None;}
+                modify(DCTL,2,0);s.attached=true;
+                return PollResult::None;
             }
             let events=read(GINTSTS);
             if events&USBRST!=0{
