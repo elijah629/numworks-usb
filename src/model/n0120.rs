@@ -6,7 +6,9 @@ pub const CORE_ID: u32 = 0x4f54_330a;
 pub const STACK_LOW: u32 = 0x2403_7000;
 pub const STACK_HIGH: u32 = 0x2403_f000;
 pub const EP0_PACKET_BYTES: u8 = 64;
-pub const ENDPOINT_COUNT: usize = 1;
+pub const ENDPOINT_COUNT: usize = 9;
+/// Conservative maximum FIFO reservation: 256 RX + 9 × 16 TX words.
+pub const MAX_FIFO_BUDGET: usize = 400;
 // Stock-style 128-word RX FIFO + 16-word EP0 TX FIFO.
 pub const EP0_FIFO_BUDGET: usize = 144;
 // Confirmed by GHWCFG3 on the qualified N0120. Validate before use.
@@ -41,6 +43,7 @@ pub enum PreflightError {
     InsufficientEndpoints,
     WrongPhy,
     StackRange,
+    NoDedicatedTxFifos,
 }
 impl PreflightError {
     pub const fn message(self) -> &'static str {
@@ -54,6 +57,7 @@ impl PreflightError {
             Self::InsufficientEndpoints => "insufficient endpoints",
             Self::WrongPhy => "internal full-speed PHY not selected",
             Self::StackRange => "stack pointer outside expected range",
+            Self::NoDedicatedTxFifos => "dedicated TX FIFO hardware required",
         }
     }
 }
@@ -72,6 +76,7 @@ impl Preflight {
         if self.gintsts & 1 != 0 { return Err(HostMode); }
         if self.gahbcfg & (1 << 5) != 0 { return Err(DmaEnabled); }
         if self.fifo_words() < PHYSICAL_FIFO_WORDS as u32 { return Err(InsufficientFifo); }
+        if self.hwcfg4 & (1 << 25) == 0 { return Err(NoDedicatedTxFifos); }
         if self.endpoint_count() < ENDPOINT_COUNT as u32 { return Err(InsufficientEndpoints); }
         if self.gusbcfg & (1 << 6) == 0 { return Err(WrongPhy); }
         if !(STACK_LOW..=STACK_HIGH).contains(&self.sp) { return Err(StackRange); }
