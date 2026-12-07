@@ -14,6 +14,7 @@ pub struct Session {
     pre: Preflight,
     restored: bool,
     quiesced:bool,
+    bus_used:bool,
     // Do not send or share the session across contexts.
     _not_send_sync: core::marker::PhantomData<*mut ()>,
 }
@@ -44,7 +45,7 @@ impl Session {
         diagnostics::preflight().validate()?;
         let saved_tx=core::array::from_fn(|i| peripheral::read(0x104+4*i as u32));
         peripheral::modify(0x008, 1, 0);
-        Ok(Self { saved, saved_tx, pre, restored: false,quiesced:false, _not_send_sync: core::marker::PhantomData })
+        Ok(Self { saved, saved_tx, pre, restored: false,quiesced:false,bus_used:false, _not_send_sync: core::marker::PhantomData })
     }
     pub const fn preflight(&self) -> Preflight { self.pre }
 
@@ -54,7 +55,7 @@ impl Session {
     /// # Safety
     /// The callback must follow the session's exclusive hardware ownership
     /// and firmware contract, including single-context usage of every bus
-    /// and endpoint reference. Call exactly once per session.
+    /// and endpoint reference. Before a second bus, call prepare_next_bus.
     #[inline(never)]
     pub unsafe fn with_bus<R>(
         &mut self,
@@ -68,8 +69,31 @@ impl Session {
     /// Same ownership requirements as with_bus.
     #[inline(never)]
     pub unsafe fn with_bus_traced<R>(&mut self, trace:Option<fn(ControllerInitStage)>, run:impl for<'a> FnOnce(&'a UsbBusAllocator<Bus>)->R)->R {
+        assert!(!self.bus_used,"previous USB bus must be quiesced before replacement");
+        self.bus_used=true;
         let bus = N0120Bus::new(self.pre.stock_trdt(), peripheral::read(0x044), ((self.pre.hwcfg4>>26)&15) as usize,trace);
         run(&bus)
+    }
+
+    /// Replace the logical USB device while retaining the original firmware
+    /// snapshot and exclusive peripheral ownership. The previous allocator
+    /// and every endpoint have already been dropped by with_bus_traced.
+    /// A bounded 250 ms detach interval permits host re-enumeration.
+    /// # Safety
+    /// Same foreground ownership and live-clock contract as begin. No bus
+    /// or endpoint from the preceding closure may be used again.
+    /// On failure, do not construct another bus; finish the session.
+    pub unsafe fn prepare_next_bus(&mut self)->bool {
+        if !self.bus_used || self.restored{return false;}
+        if !crate::driver::quiesce(){return false;}
+        let start=peripheral::uptime_ms();
+        for _ in 0..20_000_000 {
+            if peripheral::uptime_ms().wrapping_sub(start)>=250{
+                self.bus_used=false;return true;
+            }
+            core::hint::spin_loop();
+        }
+        false
     }
 
     /// Restore global registers and return an observational comparison.
