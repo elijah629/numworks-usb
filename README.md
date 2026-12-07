@@ -25,7 +25,7 @@ Pin an audited commit for reproducible builds. The optional critical-section fea
 Example integration (inside an NWA application, after checking the hardware and safety contract):
 
 ```rust,ignore
-use numworks_usb::{Session, build_device, usb_device::device::UsbVidPid};
+use numworks_usb::{Session, build_device, service, usb_device::device::UsbVidPid};
 
 // SAFETY: the application must meet every requirement in Session::begin
 // and Session::with_bus, including exclusive ownership, correct firmware
@@ -38,8 +38,10 @@ unsafe {
         let mut class = MyClass::new(bus);
         let mut device = build_device(bus, UsbVidPid(my_vid, my_pid));
         while !should_exit() {
-            device.poll(&mut [&mut class]);
+            let report = service(&mut device, &mut [&mut class]);
             if !guards.intact() { break; }
+            if report.pending { continue; }
+            // Do only a small nonblocking application work unit here.
         }
     });
 }
@@ -71,6 +73,10 @@ This API is deliberately unsafe at the hardware ownership boundary. Back up calc
 6. `120 MHz` is a timing-class input, not a measured AHB clock. At full speed the pinned driver selects TRDT=6 for AHB >=32 MHz. Sleep/clock changes remain unverified.
 7. N0120 preflight checks the expected core, PHY, FIFO capacity, device mode and stack pointer; these cannot prove complete memory safety or compatibility.
 8. Use legitimately assigned USB identifiers for distribution. The qualification project's development VID/PID is not a public product assignment.
+
+## USB service contract
+
+Use `service()` instead of a single raw `UsbDevice::poll()` before application work. It drains pending RX FIFO status, reset, suspend/resume and IN-completion events with a maximum of 32 upstream calls per turn. A pending report means service again before nonessential UI work. This is an iteration bound, not a wall-clock bound on upstream hardware waits. Keep polling during application delays; never sleep the firmware or block for computation while a session is active. A new request can arrive at any moment. The earlier 1 ms raw-sleep overflow is an open regression and the scheduler change requires hardware validation; no arbitrary no-poll gap is promised.
 
 ## Qualification
 
