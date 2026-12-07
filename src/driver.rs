@@ -102,12 +102,13 @@ struct State {
     remote_signaled:bool,
     configured:bool,
     attached:bool,
+    fifo_total:u32,
     init_trace:Option<fn(ControllerInitStage)>,
 }
 impl State {
     fn new(trdt:u32,directions:u32,max_in:usize)->Self {
         Self {packets:Bank::new(),iso_in_missed:0,iso_out_missed:0,iso_out_disable:0,iso_disable_started:None,in_pending:0,in_complete:0,setup_complete:false,out_rearm:0,
-            fault:ControllerFault::None,ins:[None;ENDPOINT_COUNT],outs:[None;ENDPOINT_COUNT],directions,max_in,trdt,reconnect_at:None,suspended_at:None,remote_signaled:false,configured:false,attached:false,init_trace:None}
+            fault:ControllerFault::None,ins:[None;ENDPOINT_COUNT],outs:[None;ENDPOINT_COUNT],directions,max_in,trdt,reconnect_at:None,suspended_at:None,remote_signaled:false,configured:false,attached:false,fifo_total:0,init_trace:None}
     }
     fn clear_transfer(&mut self) {
         self.packets.clear_all();self.iso_out_disable=0;self.iso_disable_started=None;
@@ -125,28 +126,35 @@ impl State {
 }
 
 /// The only hardware backend. Creation is restricted to a preflighted session.
-/// All shared state and register accesses are serialized by this bus's lock.
-pub struct N0120Bus { locked:AtomicU32, state:UnsafeCell<State> }
-// SAFETY: every shared access to State and the controller is protected by
-// the private atomic exclusion guard. Session construction separately
-// requires exclusive ownership of the physical peripheral.
+/// Foreground-only bus. The guard detects reentry, not inter-thread access.
+#[repr(C)]
+pub struct N0120Bus { locked:AtomicU32, state:UnsafeCell<State>, _not_send:core::marker::PhantomData<*mut ()> }
+// SAFETY: usb-device requires Sync. The unsafe Session construction and
+// with_bus contract require exactly one foreground execution context and
+// prohibit sharing endpoint/bus references with interrupt handlers or other
+// contexts. No safe independent constructor exists. The reentry guard is
+// NOT a cross-thread mutex and must never be used as one.
 unsafe impl Sync for N0120Bus {}
 struct Unlock<'a>(&'a AtomicU32);
-impl Drop for Unlock<'_> { fn drop(&mut self){self.0.store(0,Ordering::Release);} }
+impl Drop for Unlock<'_> { fn drop(&mut self){core::sync::atomic::compiler_fence(Ordering::Release);self.0.store(0,Ordering::Relaxed);} }
 impl N0120Bus {
     pub(crate) fn new(trdt:u32,directions:u32,max_in:usize,trace:Option<fn(ControllerInitStage)>)->UsbBusAllocator<Self> {
         let mut state=State::new(trdt,directions,max_in);state.init_trace=trace;
-        UsbBusAllocator::new(Self {locked:AtomicU32::new(0),state:UnsafeCell::new(state)})
+        UsbBusAllocator::new(Self {locked:AtomicU32::new(0),state:UnsafeCell::new(state),_not_send:core::marker::PhantomData})
     }
     fn with<R>(&self,f:impl FnOnce(&mut State)->R)->R {
-        assert!(self.locked.compare_exchange(0,1,Ordering::Acquire,Ordering::Relaxed).is_ok(),
-            "reentrant USB controller access");
+        // NWA user SRAM's exclusive-access behavior is not qualified.
+        // A load/store guard is sufficient under the mandatory single-context
+        // session contract. Avoid LDREX/STREX entirely; no IRQ invokes USB.
+        assert_eq!(self.locked.load(Ordering::Relaxed),0,"reentrant USB controller access");
+        self.locked.store(1,Ordering::Relaxed);
+        core::sync::atomic::compiler_fence(Ordering::Acquire);
         let _guard=Unlock(&self.locked);
         // SAFETY: exclusive access until guard drops; no reference escapes.
         f(unsafe{&mut *self.state.get()})
     }
     pub fn endpoint_guards_intact(&self)->bool {self.with(|s|s.packets.guards_intact())}
-    pub fn fifo_words_used(&self)->u32{self.with(|s|layout(s).map_or(0,|p|p.total))}
+    pub fn fifo_words_used(&self)->u32{self.with(|s|s.fifo_total)}
     pub(crate) fn sync_configuration(&self,configured:bool){
         self.with(|s|{
             if s.fault!=ControllerFault::None||s.reconnect_at.is_some()||s.configured==configured{return;}
@@ -285,6 +293,7 @@ fn reset_endpoints(s:&mut State) {
     }
     if !flush(RX_FLUSH|TX_FLUSH|(0x10<<6)){s.fail(ControllerFault::FifoTimeout);return;}
     let Some(plan)=layout(s) else{s.fail(ControllerFault::FifoTimeout);return;};
+    s.fifo_total=plan.total;
     let rx=plan.rx;
     write(GRXFSIZ,rx);
     let mut top=rx;
