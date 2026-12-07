@@ -1,7 +1,7 @@
 //! Hardware adapter. Never access arbitrary peripheral addresses.
 use crate::model::*;
 use synopsys_usb_otg::{UsbBus, UsbPeripheral};
-use usb_device::{bus::UsbBusAllocator, device::{UsbDevice, UsbDeviceBuilder, UsbRev, UsbVidPid}};
+use usb_device::{class::UsbClass, bus::UsbBusAllocator, device::{UsbDevice, UsbDeviceBuilder, UsbRev, UsbVidPid}};
 
 /// Sealed construction: only the scoped session creates this peripheral.
 pub struct N0120Usb { _private: () }
@@ -59,4 +59,50 @@ pub unsafe fn build_device(bus: &UsbBusAllocator<Bus>, vid_pid: UsbVidPid) -> Us
         .build();
     modify(0x008, 1, 0);
     device
+}
+
+/// Maximum number of upstream poll calls per service turn. This bounds
+/// iteration count, not time spent inside upstream hardware wait loops.
+pub const SERVICE_BUDGET: u8 = 32;
+
+// GINTSTS bits that upstream poll consumes (not SOF or permanently
+// asserted TX FIFO-empty bits). RXFLVL may remain set even when
+// UsbDevice::poll returns false after consuming a status-only entry.
+const PENDING_EVENTS: u32 = (1 << 4) | (1 << 11) | (1 << 12)
+    | (1 << 13) | (1 << 18) | (1 << 31);
+
+/// Outcome of a bounded USB service turn.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ServiceReport {
+    pub polls: u8,
+    pub activity: bool,
+    /// The budget expired with controller work still pending.
+    pub pending: bool,
+}
+
+/// Service queued controller events before returning to application work.
+///
+/// Unlike a single `UsbDevice::poll`, this also drains status-only
+/// RX FIFO entries, reset/suspend/resume events and IN completions.
+/// This does not guarantee that the host cannot send a new request
+/// immediately after returning; applications must call this frequently.
+/// Do not block or enter firmware sleep while USB is active.
+///
+/// # Safety
+/// The device and classes must belong to the same live N0120 session.
+/// The caller must satisfy the session's ownership and clock contract.
+pub unsafe fn service(
+    device: &mut UsbDevice<'_, Bus>,
+    classes: &mut [&mut dyn UsbClass<Bus>],
+) -> ServiceReport {
+    let mut activity = false;
+    let mut polls = 0;
+    loop {
+        activity |= device.poll(classes);
+        polls += 1;
+        let pending = read(0x014) & PENDING_EVENTS != 0;
+        if !pending || polls == SERVICE_BUDGET {
+            return ServiceReport { polls, activity, pending };
+        }
+    }
 }
