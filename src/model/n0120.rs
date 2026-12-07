@@ -7,14 +7,13 @@ pub const STACK_LOW: u32 = 0x2403_7000;
 pub const STACK_HIGH: u32 = 0x2403_f000;
 pub const EP0_PACKET_BYTES: u8 = 64;
 pub const ENDPOINT_COUNT: usize = 1;
-// Upstream allocates 30 overhead + 16 RX + 16 TX words.
-pub const EP0_FIFO_BUDGET: usize = 62;
+// Stock-style 128-word RX FIFO + 16-word EP0 TX FIFO.
+pub const EP0_FIFO_BUDGET: usize = 144;
 // Confirmed by GHWCFG3 on the qualified N0120. Validate before use.
 pub const PHYSICAL_FIFO_WORDS: usize = 952;
-// Timing-class input only; not a measured clock. Upstream selects TRDT=6
-// at full speed for any frequency >=32 MHz.
-pub const DRIVER_AHB_HZ: u32 = 120_000_000;
-pub const ENDPOINT_BUFFER_WORDS: usize = 64;
+// Exact AHB frequency is unknown. Timing is inherited from stock firmware.
+// Zero is the telemetry sentinel for an unspecified clock frequency.
+pub const DRIVER_AHB_HZ: u32 = 0;
 pub const USB_PLUGGED_SVC: u8 = 52;
 
 /// Snapshot of the registers required for preflight.

@@ -18,4 +18,4 @@ Physical hot-plug/re-enumeration, official Epsilon discovery after exit, repeate
 
 ## Release gates (not satisfied)
 
-Hardware validation of owned-buffer and per-bus lock changes; exclusive firmware ownership contract; bounded hardware waits; verified cleanup/coexistence; model-specific clock and power state validation; hardware test results; assigned public VID/PID. No finite stress test establishes Rust soundness.
+Hardware validation of the native controller, owned buffers and per-bus lock; exclusive firmware ownership contract; bounded-wait fault behavior; verified cleanup/coexistence; model-specific clock and power state validation; hardware test results; assigned public VID/PID. No finite stress test establishes Rust soundness.

@@ -22,9 +22,13 @@ pub mod diagnostics;
 pub mod session;
 #[cfg(all(feature = "n0120", target_arch = "arm", target_os = "none"))]
 mod driver;
+#[cfg(all(feature = "n0120", any(test, all(target_arch = "arm", target_os = "none"))))]
+mod packet;
 
 #[cfg(all(feature = "n0120", target_arch = "arm", target_os = "none"))]
 pub use peripheral::{build_device, is_plugged, service, Bus, ServiceReport, SERVICE_BUDGET};
+#[cfg(all(feature = "n0120", target_arch = "arm", target_os = "none"))]
+pub use driver::ControllerFault;
 #[cfg(all(feature = "n0120", target_arch = "arm", target_os = "none"))]
 pub use session::{InitStage, Session};
 #[cfg(all(feature = "n0120", target_arch = "arm", target_os = "none"))]

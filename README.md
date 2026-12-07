@@ -20,7 +20,7 @@ Select exactly one supported model. Do not use runtime MMIO probing to identify 
 numworks-usb = { git = "https://github.com/elijah629/numworks-usb", default-features = false, features = ["n0120"] }
 ```
 
-Pin an audited commit for reproducible builds. The driver uses per-bus atomic exclusion and does not install a global critical-section backend. The old feature name is retained as a compatibility no-op.
+Pin an audited commit for reproducible builds. The native N0120 controller uses per-bus atomic exclusion and owned packet storage. There is no global critical-section backend.
 
 Example integration (inside an NWA application, after checking the hardware and safety contract):
 
@@ -40,6 +40,7 @@ unsafe {
         while !should_exit() {
             let report = service(&mut device, &mut [&mut class]);
             if !device.bus().endpoint_guards_intact() { break; }
+            if report.fault != numworks_usb::ControllerFault::None { break; }
             if report.pending { continue; }
             // Do only a small nonblocking application work unit here.
         }
@@ -56,27 +57,28 @@ This is an API sketch: `MyClass`, IDs and the exit condition are application-pro
 - `peripheral.rs`: upstream Synopsys adapter and device construction.
 - `session.rs`: scoped controller ownership, endpoint storage and best-effort restoration.
 - `diagnostics.rs`: allowlisted register observations, stack samples and restoration reports.
-- `driver/`: MIT-licensed upstream controller driver adapted for owned packet storage, local synchronization and polling-only initialization.
+- `driver.rs`: native N0120 DWC2 controller implementing `usb_device::bus::UsbBus`.
+- `packet.rs`: owned receive packet and desktop unit tests.
 - `usb_device`: re-export of the standard USB stack for custom classes.
 
-Uses an adapted, MIT-licensed `synopsys-usb-otg 0.5.0` controller driver and unmodified `usb-device 0.3.2`; no allocator, RCC/MPU access, or firmware modification. The N0120 controller is an HS core running with its internal **12 Mbit/s full-speed PHY**. Only EP0 is allocated currently. CDC-ACM and bulk endpoints are future work.
+Uses a native N0120 controller backend and unmodified `usb-device 0.3.2`; no allocator, RCC/MPU access, or firmware modification. The N0120 controller is an HS core running with its internal **12 Mbit/s full-speed PHY**. Only EP0 is allocated currently. CDC-ACM and bulk endpoints are future work.
 
 ## Safety and known limitations
 
 This API is deliberately unsafe at the hardware ownership boundary. Back up calculator data before testing; stop on unexpected resets. Never select a model by trying arbitrary peripheral reads, and do not run this in exam mode.
 
 1. Epsilon's public app API does not establish exclusive controller ownership. The observed synchronous app dispatch is not a proof that the kernel never accesses USB.
-2. The adapted driver keeps IRQ output disabled during initialization, but still contains unbounded hardware waits. A fault can hang/reset the calculator.
+2. The native driver keeps IRQ output disabled throughout initialization and bounds reset/FIFO waits, reporting controller faults. A fault can hang/reset the calculator.
 3. Endpoint buffers are owned by the bus and sized for the currently supported full-speed EP0. No artificial static reference is created.
 4. Per-bus atomic exclusion serializes driver accesses and fails closed on reentry. It does not mask interrupts or authorize concurrent firmware access.
 5. Normal cleanup restores selected global registers, not all endpoint/FIFO state. Verify normal Epsilon USB discovery after exiting.
-6. `120 MHz` is a timing-class input, not a measured AHB clock. At full speed the pinned driver selects TRDT=6 for AHB >=32 MHz. Sleep/clock changes remain unverified.
+6. The controller inherits stock turnaround timing (TRDT=5 observed); actual AHB frequency and power-state behavior remain unknown.
 7. N0120 preflight checks the expected core, PHY, FIFO capacity, device mode and stack pointer; these cannot prove complete memory safety or compatibility.
 8. Use legitimately assigned USB identifiers for distribution. The qualification project's development VID/PID is not a public product assignment.
 
 ## USB service contract
 
-Use `service()` instead of a single raw `UsbDevice::poll()` before application work. It drains pending RX FIFO status, reset, suspend/resume and IN-completion events with a maximum of 32 upstream calls per turn. A pending report means service again before nonessential UI work. This is an iteration bound, not a wall-clock bound on upstream hardware waits. Keep polling during application delays; never sleep the firmware or block for computation while a session is active. A new request can arrive at any moment. The earlier 1 ms raw-sleep overflow is an open regression and the scheduler change requires hardware validation; no arbitrary no-poll gap is promised.
+Use `service()` instead of a single raw `UsbDevice::poll()` before application work. It drains pending RX FIFO status, reset, suspend/resume and IN-completion events with a maximum of 32 calls per turn. A pending report means service again before nonessential UI work. Controller reset and FIFO waits also have finite iteration budgets, not calibrated wall-clock deadlines. Check `report.fault` and stop on failure. Keep polling during application delays; never sleep the firmware or block for computation while a session is active. A new request can arrive at any moment. The earlier 1 ms raw-sleep overflow is an open regression and the scheduler change requires hardware validation; no arbitrary no-poll gap is promised.
 
 ## Qualification
 

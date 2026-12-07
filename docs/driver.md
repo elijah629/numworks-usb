@@ -1,11 +1,14 @@
-# Controller driver adaptations
+# Native N0120 controller
 
-Derived from [synopsys-usb-otg v0.5.0](https://github.com/stm32-rs/synopsys-usb-otg/tree/v0.5.0); upstream MIT license retained in src/driver/upstream-LICENSE. HS register definitions and USB protocol stack retain the upstream implementation.
+This revision replaces the generic Synopsys backend with a small N0120-specific implementation of the standard usb-device 0.3.2 UsbBus trait. No custom descriptors, USB request parser or control-transfer protocol stack. Only EP0, 64-byte full-speed packets, is supported.
 
-- Own RX packet buffers by value, with guards and checked capacity (16 words for 64-byte EP0). No fabricated static reference or overlapping allocator slice.
-- Serialize bus methods with per-instance AtomicBool acquire/release exclusion. No process-wide critical-section provider. Concurrent/reentrant calls fail closed rather than deadlock; no interrupt-handler use is supported. Private critical-section tokens protect only bus-owned mutexes while the lock is held.
-- Keep global interrupt output disabled throughout initialization while retaining event masks for polling.
-- Validate the measured 952-word FIFO capacity; keep EP0 only and upstream timing selection (TRDT=6). Actual AHB frequency remains unknown.
-- Retain bounded cooperative servicing. Raw sleep regression, firmware coexistence, shutdown and upstream unbounded hardware waits remain unresolved.
+The DWC2 register interface and sequences are informed by the earlier verified hardware observations, the upstream [synopsys-usb-otg v0.5.0](https://github.com/stm32-rs/synopsys-usb-otg/tree/v0.5.0) driver and the public [Epsilon source](https://github.com/numworks/epsilon/tree/ea4d93bac83ccdf2ab7bc562e994408f3be11d60). The previous vendored implementation remains in Git history under its MIT license. No upstream controller source is compiled now.
 
-This revision changes controller internals and must be requalified physically; previous measurements do not prove this revision works on hardware.
+- Own one 64-byte RX packet with separate setup/out and empty states; guard checks and short-buffer handling.
+- Drain receive status FIFO with bounded work; suppress old IN completions when a new SETUP aborts the previous transfer.
+- Track outstanding IN packets and return WouldBlock rather than overwriting the FIFO.
+- Keep IRQ output and DMA disabled, use local atomic exclusion, and bound reset/FIFO waits. Faults detach the device and are observable via the bus and service report.
+- Use observed stock turnaround timing, 128 RX words and 16 TX words. No claim about actual AHB frequency.
+- Keep standard usb-device address quirk, stall handling, descriptors, classes and control-transfer processing.
+
+New controller implementation is **not hardware-qualified**. The previous backend is available through Git history. No arbitrary sleep or polling gap is guaranteed. Check enumeration, zero-length and multi-packet transfers, delayed polling, detach, and Epsilon coexistence before enabling additional endpoints.

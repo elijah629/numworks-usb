@@ -1,22 +1,9 @@
 //! Hardware adapter. Never access arbitrary peripheral addresses.
 use crate::model::*;
-use crate::driver::{UsbBus, UsbPeripheral};
+use crate::driver::N0120Bus;
 use usb_device::{class::UsbClass, bus::UsbBusAllocator, device::{UsbDevice, UsbDeviceBuilder, UsbRev, UsbVidPid}};
 
-/// Sealed construction: only the scoped session creates this peripheral.
-pub struct N0120Usb { _private: () }
-impl N0120Usb {
-    pub(crate) const fn new() -> Self { Self { _private: () } }
-}
-unsafe impl UsbPeripheral for N0120Usb {
-    const REGISTERS: *const () = USB_BASE as *const ();
-    const HIGH_SPEED: bool = true; // HS core, internal FS PHY
-    const FIFO_DEPTH_WORDS: usize = PHYSICAL_FIFO_WORDS;
-    const ENDPOINT_COUNT: usize = ENDPOINT_COUNT;
-    fn enable() {} // Epsilon already initialized the clock and pins.
-    fn ahb_frequency_hz(&self) -> u32 { DRIVER_AHB_HZ }
-}
-pub type Bus = UsbBus<N0120Usb>;
+pub type Bus = N0120Bus;
 
 pub(crate) fn read(offset: u32) -> u32 {
     // All callers use fixed, known USB offsets on the selected board.
@@ -60,15 +47,13 @@ pub unsafe fn build_device(bus: &UsbBusAllocator<Bus>, vid_pid: UsbVidPid) -> Us
     device
 }
 
-/// Maximum number of upstream poll calls per service turn. This bounds
-/// iteration count, not time spent inside upstream hardware wait loops.
+/// Maximum number of controller poll calls per service turn. Controller waits also use finite iteration budgets.
 pub const SERVICE_BUDGET: u8 = 32;
 
-// GINTSTS bits that upstream poll consumes (not SOF or permanently
+// GINTSTS bits that controller poll consumes (not SOF or permanently
 // asserted TX FIFO-empty bits). RXFLVL may remain set even when
 // UsbDevice::poll returns false after consuming a status-only entry.
-const PENDING_EVENTS: u32 = (1 << 4) | (1 << 11) | (1 << 12)
-    | (1 << 13) | (1 << 18) | (1 << 31);
+const PENDING_EVENTS: u32 = crate::driver::EVENTS & !(1 << 19);
 
 /// Outcome of a bounded USB service turn.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -77,6 +62,7 @@ pub struct ServiceReport {
     pub activity: bool,
     /// The budget expired with controller work still pending.
     pub pending: bool,
+    pub fault: crate::driver::ControllerFault,
 }
 
 /// Service queued controller events before returning to application work.
@@ -99,9 +85,10 @@ pub unsafe fn service(
     loop {
         activity |= device.poll(classes);
         polls += 1;
-        let pending = read(0x014) & PENDING_EVENTS != 0;
+        let fault = device.bus().fault();
+        let pending = fault == crate::driver::ControllerFault::None && read(0x014) & PENDING_EVENTS != 0;
         if !pending || polls == SERVICE_BUDGET {
-            return ServiceReport { polls, activity, pending };
+            return ServiceReport { polls, activity, pending, fault };
         }
     }
 }

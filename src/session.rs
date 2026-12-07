@@ -1,6 +1,6 @@
 //! Scoped experimental controller ownership and best-effort restoration.
-use crate::{diagnostics::{self, Restoration, SAVE_REGS}, model::*, peripheral::{self, Bus, N0120Usb}};
-use crate::driver::UsbBus;
+use crate::{diagnostics::{self, Restoration, SAVE_REGS}, model::*, peripheral::{self, Bus}};
+use crate::driver::N0120Bus;
 use usb_device::bus::UsbBusAllocator;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -53,7 +53,7 @@ impl Session {
         &mut self,
         run: impl for<'a> FnOnce(&'a UsbBusAllocator<Bus>) -> R,
     ) -> R {
-        let bus = UsbBus::new(N0120Usb::new(), ENDPOINT_BUFFER_WORDS);
+        let bus = N0120Bus::new(self.pre.stock_trdt());
         run(&bus)
     }
 
