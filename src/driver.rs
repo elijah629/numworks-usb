@@ -77,6 +77,10 @@ impl Config{fn iso(self)->bool{matches!(self.ty,EndpointType::Isochronous{..})}f
 #[repr(u8)]
 pub enum ControllerFault { None=0, ClockOrResetTimeout=1, FifoTimeout=2, UnexpectedSpeed=3, UnexpectedPacket=4 }
 
+/// Optional one-shot foreground trace for first initialization. The hook
+/// must not access USB, sleep, or reenter the bus.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum ControllerInitStage { MaskInterrupts, SelectPhy, WaitAhb, CoreReset, RestorePhy, DeviceConfig, EndpointSetup, Connect, Ready }
 struct State {
     packets:Bank,
     iso_in_missed:u32,
@@ -97,11 +101,12 @@ struct State {
     suspended_at:Option<u32>,
     remote_signaled:bool,
     configured:bool,
+    init_trace:Option<fn(ControllerInitStage)>,
 }
 impl State {
     fn new(trdt:u32,directions:u32,max_in:usize)->Self {
         Self {packets:Bank::new(),iso_in_missed:0,iso_out_missed:0,iso_out_disable:0,iso_disable_started:None,in_pending:0,in_complete:0,setup_complete:false,out_rearm:0,
-            fault:ControllerFault::None,ins:[None;ENDPOINT_COUNT],outs:[None;ENDPOINT_COUNT],directions,max_in,trdt,reconnect_at:None,suspended_at:None,remote_signaled:false,configured:false}
+            fault:ControllerFault::None,ins:[None;ENDPOINT_COUNT],outs:[None;ENDPOINT_COUNT],directions,max_in,trdt,reconnect_at:None,suspended_at:None,remote_signaled:false,configured:false,init_trace:None}
     }
     fn clear_transfer(&mut self) {
         self.packets.clear_all();self.iso_out_disable=0;self.iso_disable_started=None;
@@ -128,8 +133,9 @@ unsafe impl Sync for N0120Bus {}
 struct Unlock<'a>(&'a AtomicBool);
 impl Drop for Unlock<'_> { fn drop(&mut self){self.0.store(false,Ordering::Release);} }
 impl N0120Bus {
-    pub(crate) fn new(trdt:u32,directions:u32,max_in:usize)->UsbBusAllocator<Self> {
-        UsbBusAllocator::new(Self {locked:AtomicBool::new(false),state:UnsafeCell::new(State::new(trdt,directions,max_in))})
+    pub(crate) fn new(trdt:u32,directions:u32,max_in:usize,trace:Option<fn(ControllerInitStage)>)->UsbBusAllocator<Self> {
+        let mut state=State::new(trdt,directions,max_in);state.init_trace=trace;
+        UsbBusAllocator::new(Self {locked:AtomicBool::new(false),state:UnsafeCell::new(state)})
     }
     fn with<R>(&self,f:impl FnOnce(&mut State)->R)->R {
         assert!(self.locked.compare_exchange(false,true,Ordering::Acquire,Ordering::Relaxed).is_ok(),
@@ -399,25 +405,36 @@ fn direction_ok(s:&State,n:usize,dir:UsbDirection)->bool{
     match dir{UsbDirection::In=>n<=s.max_in&&(kind==0||kind==1),UsbDirection::Out=>kind==0||kind==2}
 }
 fn initialize(s:&mut State){
+        let trace=s.init_trace.take();
+        let mark=|stage|{if let Some(hook)=trace{hook(stage);}};
+        mark(ControllerInitStage::MaskInterrupts);
         modify(GAHBCFG,1|(1<<5),0);
         modify(DCTL,0,2);
         write(PCGCCTL,0);
+        mark(ControllerInitStage::SelectPhy);
         // Internal FS PHY, device mode. Reuse Epsilon's peripheral clock.
         modify(GUSBCFG,(1<<29)|(1<<8)|(1<<4), (1<<30)|(1<<6));
+        mark(ControllerInitStage::WaitAhb);
         if !wait(GRSTCTL,AHB_IDLE,AHB_IDLE){s.fail(ControllerFault::ClockOrResetTimeout);return;}
+        mark(ControllerInitStage::CoreReset);
         write(GRSTCTL,CORE_RESET);
         if !wait(GRSTCTL,CORE_RESET,0){s.fail(ControllerFault::ClockOrResetTimeout);return;}
+        mark(ControllerInitStage::RestorePhy);
         modify(GAHBCFG,1|(1<<5),0);
         modify(GCCFG,0,1<<16);
         write(PCGCCTL,0);
         modify(GUSBCFG,15<<10,s.trdt<<10);
         modify(DCTL,0,2);
+        mark(ControllerInitStage::DeviceConfig);
         modify(DCFG,3|(3<<11)|(0x7f<<4),3);
+        mark(ControllerInitStage::EndpointSetup);
         reset_endpoints(s);
         if s.fault!=ControllerFault::None{return;}
         write(GINTSTS,USBRST|ENUMDNE|SUSPEND|WAKE);
         write(GINTMSK,(EVENTS&!OEPINT)|if cfg!(feature="experimental-isochronous"){ISO_EVENTS}else{0});
+        mark(ControllerInitStage::Connect);
         modify(DCTL,2,0);
+        mark(ControllerInitStage::Ready);
 }
 impl UsbBus for N0120Bus {
     fn alloc_ep(&mut self,dir:UsbDirection,addr:Option<EndpointAddress>,ty:EndpointType,mps:u16,interval:u8)->Result<EndpointAddress>{
