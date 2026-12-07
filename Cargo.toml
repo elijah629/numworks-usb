@@ -21,4 +21,4 @@ n0115 = []
 poll-only-critical-section = []
 
 [dependencies]
-usb-device = { version = "=0.3.2", optional = true }
+usb-device = { version = "=0.3.2", features = ["control-buffer-256"], optional = true }
