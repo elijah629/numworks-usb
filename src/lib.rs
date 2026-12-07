@@ -20,12 +20,12 @@ mod peripheral;
 pub mod diagnostics;
 #[cfg(all(feature = "n0120", target_arch = "arm", target_os = "none"))]
 pub mod session;
-#[cfg(all(feature = "n0120", feature = "poll-only-critical-section", target_arch = "arm", target_os = "none"))]
-mod critical;
+#[cfg(all(feature = "n0120", target_arch = "arm", target_os = "none"))]
+mod driver;
 
 #[cfg(all(feature = "n0120", target_arch = "arm", target_os = "none"))]
 pub use peripheral::{build_device, is_plugged, service, Bus, ServiceReport, SERVICE_BUDGET};
 #[cfg(all(feature = "n0120", target_arch = "arm", target_os = "none"))]
-pub use session::{EndpointGuards, InitStage, Session};
+pub use session::{InitStage, Session};
 #[cfg(all(feature = "n0120", target_arch = "arm", target_os = "none"))]
 pub use usb_device;

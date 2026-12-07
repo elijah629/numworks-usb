@@ -17,10 +17,10 @@ Select exactly one supported model. Do not use runtime MMIO probing to identify 
 ## Using the crate
 
 ```toml
-numworks-usb = { git = "https://github.com/elijah629/numworks-usb", default-features = false, features = ["n0120", "poll-only-critical-section"] }
+numworks-usb = { git = "https://github.com/elijah629/numworks-usb", default-features = false, features = ["n0120"] }
 ```
 
-Pin an audited commit for reproducible builds. The optional critical-section feature installs a **global no-op backend**; omit it if your application supplies its own correct backend. It is only appropriate for a single-context polling program with no concurrent critical-section users.
+Pin an audited commit for reproducible builds. The driver uses per-bus atomic exclusion and does not install a global critical-section backend. The old feature name is retained as a compatibility no-op.
 
 Example integration (inside an NWA application, after checking the hardware and safety contract):
 
@@ -32,14 +32,14 @@ use numworks_usb::{Session, build_device, service, usb_device::device::UsbVidPid
 // ABI, no DMA, no concurrent access, and an unplugged cable at startup.
 let mut session = unsafe { Session::begin(|_| {}) }?;
 unsafe {
-    session.with_bus(|bus, guards| {
+    session.with_bus(|bus| {
         // Create your UsbClass using bus before building the device.
         // Supply your own assigned VID/PID.
         let mut class = MyClass::new(bus);
         let mut device = build_device(bus, UsbVidPid(my_vid, my_pid));
         while !should_exit() {
             let report = service(&mut device, &mut [&mut class]);
-            if !guards.intact() { break; }
+            if !device.bus().endpoint_guards_intact() { break; }
             if report.pending { continue; }
             // Do only a small nonblocking application work unit here.
         }
@@ -56,19 +56,19 @@ This is an API sketch: `MyClass`, IDs and the exit condition are application-pro
 - `peripheral.rs`: upstream Synopsys adapter and device construction.
 - `session.rs`: scoped controller ownership, endpoint storage and best-effort restoration.
 - `diagnostics.rs`: allowlisted register observations, stack samples and restoration reports.
-- `critical.rs`: explicitly opt-in polling-only critical-section backend.
+- `driver/`: MIT-licensed upstream controller driver adapted for owned packet storage, local synchronization and polling-only initialization.
 - `usb_device`: re-export of the standard USB stack for custom classes.
 
-Uses unmodified `synopsys-usb-otg 0.5.0` and `usb-device 0.3.2`; no allocator, RCC/MPU access, or firmware modification. The N0120 controller is an HS core running with its internal **12 Mbit/s full-speed PHY**. Only EP0 is allocated currently. CDC-ACM and bulk endpoints are future work.
+Uses an adapted, MIT-licensed `synopsys-usb-otg 0.5.0` controller driver and unmodified `usb-device 0.3.2`; no allocator, RCC/MPU access, or firmware modification. The N0120 controller is an HS core running with its internal **12 Mbit/s full-speed PHY**. Only EP0 is allocated currently. CDC-ACM and bulk endpoints are future work.
 
 ## Safety and known limitations
 
 This API is deliberately unsafe at the hardware ownership boundary. Back up calculator data before testing; stop on unexpected resets. Never select a model by trying arbitrary peripheral reads, and do not run this in exam mode.
 
 1. Epsilon's public app API does not establish exclusive controller ownership. The observed synchronous app dispatch is not a proof that the kernel never accesses USB.
-2. The upstream driver briefly enables its IRQ output during initialization and contains unbounded hardware waits. A fault can hang/reset the calculator.
-3. The upstream endpoint-memory API requires static storage. Scoped stack storage is an explicitly unsafe workaround, not a lifetime-sound replacement. The callback must never allow dependent objects or access to escape.
-4. The optional no-op critical-section implementation cannot mask CPU interrupts and is unsuitable for multi-context use.
+2. The adapted driver keeps IRQ output disabled during initialization, but still contains unbounded hardware waits. A fault can hang/reset the calculator.
+3. Endpoint buffers are owned by the bus and sized for the currently supported full-speed EP0. No artificial static reference is created.
+4. Per-bus atomic exclusion serializes driver accesses and fails closed on reentry. It does not mask interrupts or authorize concurrent firmware access.
 5. Normal cleanup restores selected global registers, not all endpoint/FIFO state. Verify normal Epsilon USB discovery after exiting.
 6. `120 MHz` is a timing-class input, not a measured AHB clock. At full speed the pinned driver selects TRDT=6 for AHB >=32 MHz. Sleep/clock changes remain unverified.
 7. N0120 preflight checks the expected core, PHY, FIFO capacity, device mode and stack pointer; these cannot prove complete memory safety or compatibility.
@@ -87,7 +87,7 @@ Desktop pure tests:
 ```sh
 cargo test --locked
 rustup target add thumbv7em-none-eabihf
-cargo check --locked --target thumbv7em-none-eabihf --features poll-only-critical-section
+cargo check --locked --target thumbv7em-none-eabihf --features n0120
 ```
 
 For the actual NWA build and installation, use the qualification project's Nix pipeline. CI type-checks the library; it cannot demonstrate behavior on hardware.

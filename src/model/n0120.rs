@@ -9,6 +9,8 @@ pub const EP0_PACKET_BYTES: u8 = 64;
 pub const ENDPOINT_COUNT: usize = 1;
 // Upstream allocates 30 overhead + 16 RX + 16 TX words.
 pub const EP0_FIFO_BUDGET: usize = 62;
+// Confirmed by GHWCFG3 on the qualified N0120. Validate before use.
+pub const PHYSICAL_FIFO_WORDS: usize = 952;
 // Timing-class input only; not a measured clock. Upstream selects TRDT=6
 // at full speed for any frequency >=32 MHz.
 pub const DRIVER_AHB_HZ: u32 = 120_000_000;
@@ -70,7 +72,7 @@ impl Preflight {
         if self.dctl & 2 == 0 { return Err(NotDetached); }
         if self.gintsts & 1 != 0 { return Err(HostMode); }
         if self.gahbcfg & (1 << 5) != 0 { return Err(DmaEnabled); }
-        if self.fifo_words() < EP0_FIFO_BUDGET as u32 { return Err(InsufficientFifo); }
+        if self.fifo_words() < PHYSICAL_FIFO_WORDS as u32 { return Err(InsufficientFifo); }
         if self.endpoint_count() < ENDPOINT_COUNT as u32 { return Err(InsufficientEndpoints); }
         if self.gusbcfg & (1 << 6) == 0 { return Err(WrongPhy); }
         if !(STACK_LOW..=STACK_HIGH).contains(&self.sp) { return Err(StackRange); }
@@ -82,17 +84,17 @@ impl Preflight {
 mod tests {
     use super::*;
     fn valid() -> Preflight {
-        Preflight { core_id: CORE_ID, hwcfg2: 3 << 10, hwcfg3: 904 << 16,
-            hwcfg4: 0, gusbcfg: (1 << 6) | (6 << 10), dcfg: 3, dctl: 2,
+        Preflight { core_id: CORE_ID, hwcfg2: 0x229f_e190, hwcfg3: 0x03b8_d2e8,
+            hwcfg4: 0xe3f0_0030, gusbcfg: 0x4000_1440, dcfg: 3, dctl: 2,
             gahbcfg: 0, gintsts: 0, sp: STACK_HIGH - 128 }
     }
     #[test]
     fn expected_configuration() {
         let p = valid();
         assert_eq!(p.validate(), Ok(()));
-        assert_eq!(p.fifo_words(), 904);
-        assert_eq!(p.endpoint_count(), 4);
-        assert_eq!(p.stock_trdt(), 6);
+        assert_eq!(p.fifo_words(), 952);
+        assert_eq!(p.endpoint_count(), 9);
+        assert_eq!(p.stock_trdt(), 5);
     }
     #[test]
     fn refuses_invalid_configurations() {
@@ -102,7 +104,7 @@ mod tests {
         assert_eq!(Preflight { dctl: 0, ..p }.validate(), Err(NotDetached));
         assert_eq!(Preflight { gintsts: 1, ..p }.validate(), Err(HostMode));
         assert_eq!(Preflight { gahbcfg: 32, ..p }.validate(), Err(DmaEnabled));
-        assert_eq!(Preflight { hwcfg3: 61 << 16, ..p }.validate(), Err(InsufficientFifo));
+        assert_eq!(Preflight { hwcfg3: 951 << 16, ..p }.validate(), Err(InsufficientFifo));
         assert_eq!(Preflight { gusbcfg: 0, ..p }.validate(), Err(WrongPhy));
         assert_eq!(Preflight { sp: STACK_LOW - 4, ..p }.validate(), Err(StackRange));
         assert_eq!(Preflight { sp: STACK_HIGH + 4, ..p }.validate(), Err(StackRange));

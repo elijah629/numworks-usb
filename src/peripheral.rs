@@ -1,6 +1,6 @@
 //! Hardware adapter. Never access arbitrary peripheral addresses.
 use crate::model::*;
-use synopsys_usb_otg::{UsbBus, UsbPeripheral};
+use crate::driver::{UsbBus, UsbPeripheral};
 use usb_device::{class::UsbClass, bus::UsbBusAllocator, device::{UsbDevice, UsbDeviceBuilder, UsbRev, UsbVidPid}};
 
 /// Sealed construction: only the scoped session creates this peripheral.
@@ -11,7 +11,7 @@ impl N0120Usb {
 unsafe impl UsbPeripheral for N0120Usb {
     const REGISTERS: *const () = USB_BASE as *const ();
     const HIGH_SPEED: bool = true; // HS core, internal FS PHY
-    const FIFO_DEPTH_WORDS: usize = EP0_FIFO_BUDGET;
+    const FIFO_DEPTH_WORDS: usize = PHYSICAL_FIFO_WORDS;
     const ENDPOINT_COUNT: usize = ENDPOINT_COUNT;
     fn enable() {} // Epsilon already initialized the clock and pins.
     fn ahb_frequency_hz(&self) -> u32 { DRIVER_AHB_HZ }
@@ -45,8 +45,7 @@ pub unsafe fn is_plugged() -> bool {
 }
 
 /// Build the standard USB 2.0 EP0 device after allocating its classes.
-/// The upstream driver briefly enables the peripheral IRQ during build;
-/// this adapter disables the output immediately afterwards.
+/// The adapted controller driver keeps global IRQ output masked throughout.
 ///
 /// # Safety
 /// Must be called exactly once per live scoped session with its allocator.

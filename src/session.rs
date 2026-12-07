@@ -1,24 +1,8 @@
 //! Scoped experimental controller ownership and best-effort restoration.
 use crate::{diagnostics::{self, Restoration, SAVE_REGS}, model::*, peripheral::{self, Bus, N0120Usb}};
-use synopsys_usb_otg::UsbBus;
+use crate::driver::UsbBus;
 use usb_device::bus::UsbBusAllocator;
 
-const GUARD: u32 = 0x51a7_c0de;
-#[repr(C)]
-struct GuardedMemory {
-    low: [u32; 4],
-    words: [u32; ENDPOINT_BUFFER_WORDS],
-    high: [u32; 4],
-}
-/// Guard observations, not a proof of memory safety.
-pub struct EndpointGuards<'a> { low: &'a [u32; 4], high: &'a [u32; 4] }
-impl EndpointGuards<'_> {
-    pub fn intact(&self) -> bool {
-        self.low.iter().chain(self.high.iter()).all(|v| unsafe {
-            core::ptr::read_volatile(v) == GUARD
-        })
-    }
-}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InitStage { SaveRegister(u32), DisableInterruptOutput, AllocateBus }
 
@@ -58,27 +42,19 @@ impl Session {
     }
     pub const fn preflight(&self) -> Preflight { self.pre }
 
-    /// Create the upstream allocator and endpoint storage within one scope.
+    /// Create the bus and its owned endpoint memory within one scope.
+    /// No fabricated static lifetime or global critical-section backend.
     ///
     /// # Safety
-    /// Upstream v0.5.0 requires static endpoint storage; this temporary
-    /// extension of its lifetime relies on every dependent object and access
-    /// ending inside the callback. The callback must not leak storage or a
-    /// pointer/reference to it, allow interrupts/concurrency/DMA to access it,
-    /// or construct another allocator. Call once per session. This workaround
-    /// remains experimental pending a lifetime-correct upstream implementation.
+    /// The callback must follow the session's exclusive hardware ownership
+    /// and firmware contract. Call exactly once per session.
     #[inline(never)]
     pub unsafe fn with_bus<R>(
         &mut self,
-        run: impl for<'a> FnOnce(&'a UsbBusAllocator<Bus>, &'a EndpointGuards<'a>) -> R,
+        run: impl for<'a> FnOnce(&'a UsbBusAllocator<Bus>) -> R,
     ) -> R {
-        let mut memory = GuardedMemory { low: [GUARD; 4], words: [0; ENDPOINT_BUFFER_WORDS], high: [GUARD; 4] };
-        let guards = EndpointGuards { low: &memory.low, high: &memory.high };
-        let ep_memory = unsafe {
-            core::slice::from_raw_parts_mut(memory.words.as_mut_ptr(), memory.words.len())
-        };
-        let bus = UsbBus::new(N0120Usb::new(), ep_memory);
-        run(&bus, &guards)
+        let bus = UsbBus::new(N0120Usb::new(), ENDPOINT_BUFFER_WORDS);
+        run(&bus)
     }
 
     /// Restore global registers and return an observational comparison.

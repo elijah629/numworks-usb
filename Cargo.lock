@@ -63,8 +63,10 @@ name = "numworks-usb"
 version = "0.1.0"
 dependencies = [
  "critical-section",
- "synopsys-usb-otg",
+ "embedded-hal",
+ "ral-registers",
  "usb-device",
+ "vcell",
 ]
 
 [[package]]
@@ -84,19 +86,6 @@ name = "stable_deref_trait"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a8f112729512f8e442d81f95a8a7ddf2b7c6b8a1a6f509a95864142b30cab2d3"
-
-[[package]]
-name = "synopsys-usb-otg"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46672633ec4f32826e4267866ba732aac8a95a0b86317aadbddac7474f747407"
-dependencies = [
- "critical-section",
- "embedded-hal",
- "ral-registers",
- "usb-device",
- "vcell",
-]
 
 [[package]]
 name = "usb-device"
