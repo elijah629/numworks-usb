@@ -90,6 +90,7 @@ struct State {
     in_pending:u16,
     in_complete:u16,
     setup_complete:bool,
+    control_in:bool,
     out_rearm:u16,
     fault:ControllerFault,
     ins:[Option<Config>;ENDPOINT_COUNT],
@@ -107,13 +108,13 @@ struct State {
 }
 impl State {
     fn new(trdt:u32,directions:u32,max_in:usize)->Self {
-        Self {packets:Bank::new(),iso_in_missed:0,iso_out_missed:0,iso_out_disable:0,iso_disable_started:None,in_pending:0,in_complete:0,setup_complete:false,out_rearm:0,
+        Self {packets:Bank::new(),iso_in_missed:0,iso_out_missed:0,iso_out_disable:0,iso_disable_started:None,in_pending:0,in_complete:0,setup_complete:false,control_in:false,out_rearm:0,
             fault:ControllerFault::None,ins:[None;ENDPOINT_COUNT],outs:[None;ENDPOINT_COUNT],directions,max_in,trdt,reconnect_at:None,suspended_at:None,remote_signaled:false,configured:false,attached:false,fifo_total:0,init_trace:None}
     }
     fn clear_transfer(&mut self) {
         self.packets.clear_all();self.iso_out_disable=0;self.iso_disable_started=None;
         self.in_pending=0; self.in_complete=0;
-        self.setup_complete=false; self.out_rearm=0;
+        self.setup_complete=false; self.control_in=false; self.out_rearm=0;
     }
     fn fail(&mut self,fault:ControllerFault) {
         self.fault=fault;self.attached=false;
@@ -206,12 +207,39 @@ fn arm_out(s:&State,n:usize)->bool {
     if c.iso(){modify(ctl,FRAME_SELECT,EPENA|CNAK|next_frame_flag());}else{modify(ctl,0,EPENA|CNAK);}
     true
 }
+// A new SETUP aborts the old control transfer. On this DWC2, an
+// armed EP0 IN transaction can remain enabled after an early OUT status
+// stage (including usb-device's speculative terminating ZLP). Flushing
+// its FIFO alone does not retire the transaction. NAK, disable, flush,
+// and clear its completion before handing the new request to usb-device.
 fn cancel_in(s:&mut State)->bool {
-    modify(IN_CTL,0,SNAK);
-    if read(IN_SIZE)&PKTCNT!=0 || s.in_pending&1!=0 {
+    let active=read(IN_CTL)&EPENA!=0;
+    let queued=read(IN_SIZE)&PKTCNT!=0||s.in_pending&1!=0;
+    if active||queued{
+        modify(IN_CTL,0,SNAK);
+        if active && read(IN_CTL)&EPENA!=0{
+            // Wait until either the endpoint is NAK-effective or the
+            // previous transaction has completed on its own.
+            let mut ready=false;
+            for _ in 0..WAIT_LIMIT{
+                if read(IN_CTL)&EPENA==0||read(IN_INT)&(1<<6)!=0{ready=true;break;}
+                core::hint::spin_loop();
+            }
+            if !ready{s.fail(ControllerFault::FifoTimeout);return false;}
+            if read(IN_CTL)&EPENA!=0{
+                write(IN_INT,EPDISD);
+                modify(IN_CTL,0,EPDIS|SNAK);
+                let mut disabled=false;
+                for _ in 0..WAIT_LIMIT{
+                    if read(IN_CTL)&EPENA==0||read(IN_INT)&EPDISD!=0{disabled=true;break;}
+                    core::hint::spin_loop();
+                }
+                if !disabled{s.fail(ControllerFault::FifoTimeout);return false;}
+            }
+        }
         if !flush(TX_FLUSH){s.fail(ControllerFault::FifoTimeout);return false;}
     }
-    write(IN_SIZE,0);write(IN_INT,XFRC);
+    write(IN_SIZE,0);write(IN_INT,XFRC|EPDISD|(1<<6));
     s.in_pending&=!1;s.in_complete&=!1;true
 }
 fn layout(s:&State)->Option<fifo_plan::FifoPlan>{fifo_plan::plan(s.ins.map(|c|c.map_or(0,|c|c.mps)),s.outs.map(|c|c.map_or(0,|c|c.mps)))}
@@ -347,9 +375,18 @@ fn receive(s:&mut State) {
                 if status==6 {
                     if !cancel_in(s){return;}
                     modify(IN_CTL,STALL,0);modify(OUT_CTL,STALL,0);
-                    s.packets.clear(0);s.setup_complete=false;s.out_rearm&=!1;
+                    s.packets.clear(0);s.setup_complete=false;s.control_in=bytes[0]&0x80!=0;s.out_rearm&=!1;
                     if s.packets.store(0,Kind::Setup,&bytes[..len]).is_err(){s.fail(ControllerFault::UnexpectedPacket);return;}
-                }else if s.packets.store(n,Kind::Out,&bytes[..len]).is_err(){s.fail(ControllerFault::UnexpectedPacket);return;}
+                }else{
+                    // A zero-length OUT after an IN request is its status
+                    // stage. Retire any speculative IN ZLP before processing
+                    // another SETUP, and suppress stale IN completion.
+                    if n==0&&len==0&&s.control_in{
+                        if !cancel_in(s){return;}
+                        s.control_in=false;
+                    }
+                    if s.packets.store(n,Kind::Out,&bytes[..len]).is_err(){s.fail(ControllerFault::UnexpectedPacket);return;}
+                }
             }
             3=>{s.out_rearm|=bit;write(epreg(OUT_INT,n),XFRC);}
             4 if n==0=>{s.setup_complete=true;s.out_rearm|=1;write(OUT_INT,1<<3);}
