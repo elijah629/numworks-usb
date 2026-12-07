@@ -23,7 +23,10 @@ impl Session {
     /// # Safety
     /// Caller must establish the exact supported N0120/Epsilon ABI, available
     /// USB clock and mapped registers, detached cable, exclusive access to the
-    /// controller and one execution context. A preflight match does NOT prove
+    /// controller and exactly one foreground execution context. The bus's
+    /// reentry guard deliberately does not implement cross-context exclusion:
+    /// do not share bus or endpoint references with interrupts, threads, or
+    /// other execution contexts. A preflight match does NOT prove
     /// ownership. No other code may use this hardware during the session.
     #[inline(never)]
     pub unsafe fn begin(mut progress: impl FnMut(InitStage)) -> Result<Self, PreflightError> {
@@ -50,7 +53,8 @@ impl Session {
     ///
     /// # Safety
     /// The callback must follow the session's exclusive hardware ownership
-    /// and firmware contract. Call exactly once per session.
+    /// and firmware contract, including single-context usage of every bus
+    /// and endpoint reference. Call exactly once per session.
     #[inline(never)]
     pub unsafe fn with_bus<R>(
         &mut self,
